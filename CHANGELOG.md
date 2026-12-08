@@ -20,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lifecycle paths route the refusal through the adapter, so frameworks raise
   their native, non-retryable block.
 - **Outages retry before `on_api_error` applies (PROD-293).** A timeout,
-  network error or 5xx on evaluate is retried up to 3 attempts with backoff.
-  All attempts share the existing `timeout_seconds` budget, so the worst-case
-  latency does not grow. Each attempt is re-signed (nonces/jtis are
+  network error or 5xx on evaluate is retried up to 3 attempts with backoff,
+  inside the existing `timeout_seconds`. The first attempt gets the whole
+  timeout, so a slow but healthy Core answers exactly as before; retries only
+  use what is left, so they follow fast failures (connection refused/reset,
+  5xx) and never stretch the worst-case latency. Each attempt is re-signed (nonces/jtis are
   single-use) and every attempt of one evaluation sends the same
   `Idempotency-Key`, so Core answers a retry of an already-applied event with
   the original verdict instead of recording it twice. Other 4xx (400, 404,

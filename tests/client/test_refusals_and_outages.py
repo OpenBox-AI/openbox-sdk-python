@@ -274,9 +274,9 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
         assert first.content == second.content  # same body ⇒ Core replays, never 409
         assert first.headers["x-openbox-agent-nonce"] != second.headers["x-openbox-agent-nonce"]
 
-    def test_attempts_and_backoff_stay_within_the_timeout_budget(self, monkeypatch):
-        """Each attempt that times out burns its whole share; the retries plus
-        the real backoff still finish inside timeout_seconds."""
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        """Fake monotonic clock; the handler advances it by the time Core takes."""
         monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.2)
 
         class FakeClock:
@@ -288,17 +288,55 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
             def sleep(self, seconds):
                 self.now += seconds
 
-        clock = FakeClock()
-        monkeypatch.setattr(client_module, "time", clock)
+        fake = FakeClock()
+        monkeypatch.setattr(client_module, "time", fake)
+        return fake
+
+    def test_slow_but_healthy_core_succeeds_on_the_first_attempt(self, clock):
+        """The first attempt gets the whole old timeout: a Core answering in
+        25 s of a 30 s budget is never cut short or retried."""
+        seen = []
 
         def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
+            clock.now += 25.0
+            return httpx.Response(200, json={"verdict": "block", "reason": "slow but sure"})
+
+        result = make_client(handler, timeout=30.0).evaluate({"x": 1})
+        assert result.verdict is Verdict.BLOCK
+        assert result.fallback_used is False
+        assert seen == [30.0]
+
+    def test_slow_timeout_burns_the_budget_and_is_not_retried(self, clock):
+        """A timeout that used the whole budget adds no extra latency."""
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
             clock.now += request.extensions["timeout"]["read"]
             raise httpx.ReadTimeout("slow")
 
-        result = make_client(handler, timeout=3.0).evaluate({"x": 1})
+        result = make_client(handler, timeout=30.0).evaluate({"x": 1})
+        assert seen == [30.0]
         assert result.fallback_used is True
+        assert clock.now <= 30.0 + 1e-9
+
+    def test_fast_failures_retry_with_the_budget_that_is_left(self, clock):
+        """Connection refused costs little, so retries follow — each one gets
+        only what is left, and the total never exceeds timeout_seconds."""
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
+            clock.now += 1.0
+            raise httpx.ConnectError("refused")
+
+        result = make_client(handler, timeout=30.0).evaluate({"x": 1})
+        assert len(seen) == client_module._EVALUATE_MAX_ATTEMPTS
+        assert seen[0] == 30.0
+        assert seen[1] < 30.0 and seen[2] < seen[1]
         assert "after 3 attempts" in result.reason
-        assert clock.now <= 3.0 + 1e-9
+        assert clock.now <= 30.0 + 1e-9
 
     def test_no_retry_when_budget_cannot_cover_the_backoff(self, monkeypatch):
         monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 5.0)

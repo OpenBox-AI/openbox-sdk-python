@@ -25,11 +25,12 @@ Transport rules:
   ``GovernanceBlockedError``) carrying Core's ``message``, ``refusal_reason``
   and status. It is never retried and ``on_api_error`` never applies — the
   same request gets the same answer until a key, plan or licence changes.
-- An OUTAGE (timeout, network error, 5xx) on evaluate is retried with backoff;
-  every attempt shares the client's ``timeout_seconds`` budget, so retries
-  never stretch the worst-case latency. Each attempt is re-signed (nonces are
-  single-use) and carries one ``Idempotency-Key`` so Core answers a retry of
-  an already-applied event with the original verdict.
+- An OUTAGE (timeout, network error, 5xx) on evaluate is retried with backoff
+  inside the client's ``timeout_seconds``: the first attempt gets the whole
+  timeout, retries only use what is left, so the worst-case latency never
+  grows and a slow-but-healthy Core is never cut short. Each attempt is
+  re-signed (nonces are single-use) and carries one ``Idempotency-Key`` so Core
+  answers a retry of an already-applied event with the original verdict.
 - Other 4xx (400/404/409/413/422) are request errors: not retried.
 - After that, ``on_api_error`` applies — contract violations raise before any
   send (see gate.py) and are never converted to fail-open ALLOWs:
@@ -116,11 +117,12 @@ FAIL_OPEN_LOG_MESSAGE = (
     "(fail_open): %s"
 )
 
-# Evaluate outage retry. All attempts share ``timeout_seconds``: each attempt
-# gets an even share of what is left, and a backoff sleep only happens when
-# at least as much budget would remain for the next attempt.
-# ponytail: even split — a Core that needs more than timeout/3 to answer now
-# times out where one long attempt used to succeed; raise timeout_seconds then.
+# Evaluate outage retry inside ``timeout_seconds``: the FIRST attempt gets the
+# whole timeout (exactly the old per-request timeout, so a slow but healthy
+# Core still answers on the first try); retries only use what is left, so they
+# follow fast failures (connection refused/reset, 5xx) and never a slow
+# timeout. A backoff sleep only happens when at least as much budget would
+# remain for the next attempt.
 _EVALUATE_MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = 0.2  # doubles per retry
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -187,10 +189,9 @@ def _extract_reason_code(body: bytes | None) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def _attempt_timeout(deadline: float, attempt: int) -> float:
-    """Even share of the remaining budget across the attempts still allowed."""
-    remaining = max(deadline - time.monotonic(), 0.001)
-    return remaining / (_EVALUATE_MAX_ATTEMPTS - attempt + 1)
+def _attempt_timeout(deadline: float) -> float:
+    """All of the remaining budget: the first attempt gets the full timeout."""
+    return max(deadline - time.monotonic(), 0.001)
 
 
 def _retry_delay(deadline: float, attempt: int) -> float | None:
@@ -253,7 +254,7 @@ def send_with_outage_retry(send: Callable[[float], Any], timeout_seconds: float)
     deadline = time.monotonic() + timeout_seconds
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
-            response = send(_attempt_timeout(deadline, attempt))
+            response = send(_attempt_timeout(deadline))
         except OpenBoxError:
             raise  # the SDK's own signing/config/identity errors are not outages
         except Exception as e:  # network layer (non-httpx errors re-raise)
@@ -278,7 +279,7 @@ async def asend_with_outage_retry(
     deadline = time.monotonic() + timeout_seconds
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
-            response = await send(_attempt_timeout(deadline, attempt))
+            response = await send(_attempt_timeout(deadline))
         except OpenBoxError:
             raise  # the SDK's own signing/config/identity errors are not outages
         except Exception as e:
