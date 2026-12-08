@@ -321,6 +321,55 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
         assert result.fallback_used is True
         assert clock.now <= 30.0 + 1e-9
 
+    def test_custom_httpx_timeout_is_kept_on_the_first_attempt(self, clock):
+        """A client configured with httpx.Timeout(connect=5, read=60) — e.g. a
+        subclass overriding _sync/_async — keeps read=60 on the first attempt;
+        a retry keeps connect=5 and caps the rest by the budget left."""
+        seen = []
+
+        def handler(request):
+            seen.append(dict(request.extensions["timeout"]))
+            clock.now += 1.0
+            if len(seen) == 1:
+                raise httpx.ConnectError("refused")
+            return httpx.Response(200, json={"verdict": "allow"})
+
+        class LongReadClient(EvaluationClient):
+            def _sync(self):
+                if self._sync_client is None:
+                    self._sync_client = httpx.Client(
+                        timeout=httpx.Timeout(30.0, connect=5.0, read=60.0),
+                        transport=httpx.MockTransport(handler),
+                    )
+                return self._sync_client
+
+        result = LongReadClient("https://core.test", "obx_test_abc").evaluate({"x": 1})
+        assert result.verdict is Verdict.ALLOW
+        first, retry = seen
+        assert first == {"connect": 5.0, "read": 60.0, "write": 30.0, "pool": 30.0}
+        assert retry["connect"] == 5.0  # the caller's smaller value is kept
+        assert 55.0 < retry["read"] < 60.0  # capped by the 60 s budget left
+        assert retry["write"] == 30.0 and retry["pool"] == 30.0
+
+    async def test_async_custom_httpx_timeout_is_kept_on_the_first_attempt(self):
+        seen = []
+
+        def handler(request):
+            seen.append(dict(request.extensions["timeout"]))
+            return httpx.Response(200, json={"verdict": "allow"})
+
+        class LongReadClient(EvaluationClient):
+            def _async(self):
+                if self._async_client is None:
+                    self._async_client = httpx.AsyncClient(
+                        timeout=httpx.Timeout(30.0, connect=5.0, read=60.0),
+                        transport=httpx.MockTransport(handler),
+                    )
+                return self._async_client
+
+        await LongReadClient("https://core.test", "obx_test_abc").aevaluate({"x": 1})
+        assert seen == [{"connect": 5.0, "read": 60.0, "write": 30.0, "pool": 30.0}]
+
     def test_no_retry_once_the_budget_is_spent_even_without_backoff(self, clock, monkeypatch):
         monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.0)
         calls = []

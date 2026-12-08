@@ -189,21 +189,60 @@ def _extract_reason_code(body: bytes | None) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def _attempt_timeout(deadline: float) -> float:
-    """All of the remaining budget: the first attempt gets the full timeout."""
-    return max(deadline - time.monotonic(), 0.001)
+def _budget_seconds(timeout: Any) -> float | None:
+    """The retry budget: the caller's own timeout — for an ``httpx.Timeout``,
+    its largest set value (e.g. a long read). None when nothing is set."""
+    if isinstance(timeout, int | float):
+        return float(timeout)
+    limits = [
+        v
+        for v in (timeout.connect, timeout.read, timeout.write, timeout.pool)
+        if v is not None
+    ]
+    return max(limits) if limits else None
 
 
-def _retry_delay(deadline: float, attempt: int) -> float | None:
+def _attempt_timeout(timeout: Any, deadline: float | None, attempt: int) -> Any:
+    """The timeout for one attempt.
+
+    The first attempt gets the caller's timeout UNCHANGED — the exact old
+    per-request timeout, including a custom ``httpx.Timeout`` (say connect=5,
+    read=60). A retry keeps each of the caller's values but caps it by the
+    budget that is left, so retries never stretch the worst-case latency.
+    """
+    if attempt == 1 or deadline is None:
+        return timeout
+    remaining = max(deadline - time.monotonic(), 0.001)
+    if isinstance(timeout, int | float):
+        return min(float(timeout), remaining)
+    import httpx
+
+    def cap(value: float | None) -> float:
+        return remaining if value is None else min(value, remaining)
+
+    return httpx.Timeout(
+        connect=cap(timeout.connect),
+        read=cap(timeout.read),
+        write=cap(timeout.write),
+        pool=cap(timeout.pool),
+    )
+
+
+def _retry_delay(deadline: float | None, attempt: int) -> float | None:
     """Backoff before the next attempt, or None when out of attempts/budget."""
     if attempt >= _EVALUATE_MAX_ATTEMPTS:
         return None
     delay = _RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
     # Retry only if budget is left and the next attempt would get at least as
     # long as the wait — nothing is retried after a timeout that used it all.
-    if deadline - time.monotonic() <= 2 * delay:
+    if deadline is not None and deadline - time.monotonic() <= 2 * delay:
         return None
     return delay
+
+
+def _deadline(timeout: Any) -> float | None:
+    budget = _budget_seconds(timeout)
+    return None if budget is None else time.monotonic() + budget
 
 
 def status_detail(response: Any) -> str:
@@ -243,19 +282,23 @@ def _give_up(reason: str, attempt: int) -> GovernanceAPIError:
     return GovernanceAPIError(reason)
 
 
-def send_with_outage_retry(send: Callable[[float], Any], timeout_seconds: float) -> Any:
-    """Run ``send(attempt_timeout)`` and retry outages inside ``timeout_seconds``.
+def send_with_outage_retry(send: Callable[[Any], Any], timeout: Any) -> Any:
+    """Run ``send(attempt_timeout)`` and retry outages inside ``timeout``.
 
-    ``send`` performs ONE attempt and returns the httpx response; it must
-    re-sign each time (nonces are single-use). Returns the first response that
-    is not an outage — verdicts, refusals and request errors are the caller's
-    to classify. Raises ``GovernanceAPIError`` once the outage outlasts the
-    attempts or the budget; the caller then applies ``on_api_error``.
+    ``timeout`` is the caller's own per-request timeout — seconds, or the
+    ``httpx.Timeout`` its client is configured with (pass ``client.timeout``).
+    The first attempt gets it unchanged; retries get it capped by the budget
+    left (its largest value). ``send`` performs ONE attempt with the timeout
+    it is given and returns the httpx response; it must re-sign each time
+    (nonces are single-use). Returns the first response that is not an outage
+    — verdicts, refusals and request errors are the caller's to classify.
+    Raises ``GovernanceAPIError`` once the outage outlasts the attempts or the
+    budget; the caller then applies ``on_api_error``.
     """
-    deadline = time.monotonic() + timeout_seconds
+    deadline = _deadline(timeout)
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
-            response = send(_attempt_timeout(deadline))
+            response = send(_attempt_timeout(timeout, deadline, attempt))
         except OpenBoxError:
             raise  # the SDK's own signing/config/identity errors are not outages
         except Exception as e:  # network layer (non-httpx errors re-raise)
@@ -274,13 +317,13 @@ def send_with_outage_retry(send: Callable[[float], Any], timeout_seconds: float)
 
 
 async def asend_with_outage_retry(
-    send: Callable[[float], Awaitable[Any]], timeout_seconds: float
+    send: Callable[[Any], Awaitable[Any]], timeout: Any
 ) -> Any:
     """Async :func:`send_with_outage_retry`."""
-    deadline = time.monotonic() + timeout_seconds
+    deadline = _deadline(timeout)
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
-            response = await send(_attempt_timeout(deadline))
+            response = await send(_attempt_timeout(timeout, deadline, attempt))
         except OpenBoxError:
             raise  # the SDK's own signing/config/identity errors are not outages
         except Exception as e:
@@ -977,7 +1020,9 @@ class EvaluationClient:
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
         )
 
-        def send(attempt_timeout: float) -> Any:
+        http = self._sync()
+
+        def send(attempt_timeout: Any) -> Any:
             nonlocal first
             # Re-signed per attempt: v1 nonces and v2 jtis are single-use.
             url, headers, body = first or self._prepared(
@@ -985,10 +1030,12 @@ class EvaluationClient:
             )
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
-            return self._sync().post(url, content=body, headers=headers, timeout=attempt_timeout)
+            return http.post(url, content=body, headers=headers, timeout=attempt_timeout)
 
         try:
-            response = send_with_outage_retry(send, self._timeout)
+            # The client's OWN timeout (a subclass may configure its own
+            # httpx.Timeout in _sync/_async), never a flattened number.
+            response = send_with_outage_retry(send, http.timeout)
         except GovernanceAPIError as e:
             return self._network_failure(str(e))
         return self._evaluate_outcome(response)
@@ -1000,19 +1047,19 @@ class EvaluationClient:
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
         )
 
-        async def send(attempt_timeout: float) -> Any:
+        http = self._async()
+
+        async def send(attempt_timeout: Any) -> Any:
             nonlocal first
             url, headers, body = first or await self._aprepared(
                 "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
             )
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
-            return await self._async().post(
-                url, content=body, headers=headers, timeout=attempt_timeout
-            )
+            return await http.post(url, content=body, headers=headers, timeout=attempt_timeout)
 
         try:
-            response = await asend_with_outage_retry(send, self._timeout)
+            response = await asend_with_outage_retry(send, http.timeout)
         except GovernanceAPIError as e:
             return self._network_failure(str(e))
         return self._evaluate_outcome(response)
