@@ -321,6 +321,18 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
         assert result.fallback_used is True
         assert clock.now <= 30.0 + 1e-9
 
+    def test_no_retry_once_the_budget_is_spent_even_without_backoff(self, clock, monkeypatch):
+        monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+        calls = []
+
+        def handler(request):
+            calls.append(1)
+            clock.now += request.extensions["timeout"]["read"]
+            raise httpx.ReadTimeout("slow")
+
+        make_client(handler, timeout=30.0).evaluate({"x": 1})
+        assert len(calls) == 1
+
     def test_fast_failures_retry_with_the_budget_that_is_left(self, clock):
         """Connection refused costs little, so retries follow — each one gets
         only what is left, and the total never exceeds timeout_seconds."""

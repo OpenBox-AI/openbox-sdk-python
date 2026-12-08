@@ -199,8 +199,9 @@ def _retry_delay(deadline: float, attempt: int) -> float | None:
     if attempt >= _EVALUATE_MAX_ATTEMPTS:
         return None
     delay = _RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
-    # Retry only if the next attempt would get at least as long as the wait.
-    if deadline - time.monotonic() < 2 * delay:
+    # Retry only if budget is left and the next attempt would get at least as
+    # long as the wait — nothing is retried after a timeout that used it all.
+    if deadline - time.monotonic() <= 2 * delay:
         return None
     return delay
 
