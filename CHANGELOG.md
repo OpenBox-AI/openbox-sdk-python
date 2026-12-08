@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The typed auth error is chained as `__cause__`, so its `reason_code` stays
   reachable. `validate_api_key`, handoffs and transition preflight still raise
   the typed auth errors.
+- A non-httpx exception raised while sending an evaluation (not a timeout,
+  network error or 5xx) now propagates instead of becoming a fail-open ALLOW.
 
 ## [1.4.0] - 2026-10-02
 

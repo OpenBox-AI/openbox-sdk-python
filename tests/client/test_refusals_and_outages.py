@@ -321,6 +321,13 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
         with pytest.raises(OpenBoxConfigError):
             client.evaluate({"x": 1})
 
+    def test_non_httpx_error_is_raised_not_allowed(self):
+        """Only timeouts/network/5xx are outages; a foreign exception never fails open."""
+        core = Recorder(RuntimeError("bug in a transport hook"))
+        with pytest.raises(RuntimeError):
+            make_client(core).evaluate({"x": 1})
+        assert len(core.requests) == 1
+
     def test_failing_callback_never_changes_the_outcome(self, caplog):
         def boom(_result):
             raise RuntimeError("observer down")

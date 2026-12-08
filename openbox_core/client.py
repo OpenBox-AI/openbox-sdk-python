@@ -211,13 +211,16 @@ def status_detail(response: Any) -> str:
 
 
 def _error_failure(error: Exception) -> tuple[str, bool]:
-    """``(reason, retryable)`` for an exception raised while sending.
+    """``(reason, retryable)`` for an httpx error raised while sending.
 
-    Timeouts and connection/protocol errors are outages (retried); anything
-    else is not a transport problem, so retrying would only repeat it.
+    Timeouts and connection/protocol errors are outages (retried); any other
+    httpx error would only repeat. A non-httpx exception is not an outage at
+    all and is re-raised unchanged — it must never become a fail-open ALLOW.
     """
     import httpx
 
+    if not isinstance(error, httpx.HTTPError):
+        raise error
     reason = f"Governance API unreachable ({type(error).__name__}): {error}"
     return reason, isinstance(error, httpx.TransportError)
 
@@ -253,7 +256,7 @@ def send_with_outage_retry(send: Callable[[float], Any], timeout_seconds: float)
             response = send(_attempt_timeout(deadline, attempt))
         except OpenBoxError:
             raise  # the SDK's own signing/config/identity errors are not outages
-        except Exception as e:  # network layer
+        except Exception as e:  # network layer (non-httpx errors re-raise)
             reason, retryable = _error_failure(e)
         else:
             outage = _outage_reason(response)
