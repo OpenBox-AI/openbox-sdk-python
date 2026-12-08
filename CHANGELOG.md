@@ -7,11 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-08
+
 ### Fixed
+- **A Core refusal always blocks (PROD-926).** HTTP 401/402/403 — or any body
+  with `refusal: true` — on evaluate or approval polling now raises
+  `GovernanceRefusedError` (a `GovernanceBlockedError`) carrying Core's
+  `message`, `refusal_reason`, status and `upgrade_url`, whatever
+  `on_api_error` says. Previously a 402 (evaluation cap reached, invalid
+  licence) went down the `on_api_error` path and, under the default
+  `fail_open`, the action ran ungoverned. Refusals are never retried. Hook and
+  lifecycle paths route the refusal through the adapter, so frameworks raise
+  their native, non-retryable block.
+- **Outages retry before `on_api_error` applies (PROD-293).** A timeout,
+  network error or 5xx on evaluate is retried up to 3 attempts with backoff.
+  All attempts share the existing `timeout_seconds` budget, so the worst-case
+  latency does not grow. Each attempt is re-signed (nonces/jtis are
+  single-use) and every attempt of one evaluation sends the same
+  `Idempotency-Key`, so Core answers a retry of an already-applied event with
+  the original verdict instead of recording it twice. Other 4xx (400, 404,
+  409, 413, 422) are not retried.
+- **A fail-open is never silent (PROD-293).** Every fail-open logs at ERROR
+  (`OpenBox governance unavailable — action allowed without policy evaluation
+  (fail_open): <status or error class>: <Core message>`) and calls the
+  `on_fallback` callback (`OpenBoxConfig.on_fallback` /
+  `EvaluationClient(on_fallback=...)`) with the fallback result. A callback
+  that raises is logged and never changes the outcome.
+- New public helpers for framework SDKs that keep their own HTTP path:
+  `openbox_core.errors.classify_refusal` / `error_body_message` and
+  `openbox_core.client.send_with_outage_retry` / `asend_with_outage_retry` /
+  `status_detail` / `IDEMPOTENCY_HEADER` / `FAIL_OPEN_LOG_MESSAGE`, so every
+  SDK classifies refusals and retries outages the same way.
 - Capture streamed text response bodies for sync/async `httpx` and `httpx2`
   requests without consuming the stream ahead of the caller. Emit completed
   telemetry once on EOF, close, or read failure, with bounded body capture and
   the original span/activity identity preserved.
+
+### Changed
+- On evaluate and approval polling, a 401/403 now raises
+  `GovernanceRefusedError` instead of `OpenBoxAuthError`/`OpenBoxSigningError`.
+  The typed auth error is chained as `__cause__`, so its `reason_code` stays
+  reachable. `validate_api_key`, handoffs and transition preflight still raise
+  the typed auth errors.
 
 ## [1.4.0] - 2026-10-02
 
