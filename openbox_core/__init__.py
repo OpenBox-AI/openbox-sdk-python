@@ -21,6 +21,7 @@ from .errors import (
     GovernanceAPIError,
     GovernanceBlockedError,
     GovernanceHaltError,
+    GovernanceRefusedError,
     GuardrailsValidationError,
     OpenBoxAuthError,
     OpenBoxConfigError,
@@ -37,7 +38,7 @@ from .errors import (
 # governance; eagerly it can deadlock package init as a circular import, and
 # lazily it can recurse unboundedly when a per-request header builder resolves
 # the version. Keep in sync with pyproject.toml on release.
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 __all__ = [
     "__version__",
@@ -50,6 +51,7 @@ __all__ = [
     "OpenBoxSigningError",
     "GovernanceBlockedError",
     "GovernanceHaltError",
+    "GovernanceRefusedError",
     "GovernanceAPIError",
     "GuardrailsValidationError",
     "ApprovalExpiredError",

@@ -1,0 +1,393 @@
+"""Core refusals always block; outages retry within the timeout budget, then
+follow on_api_error; every fail-open is logged at ERROR and reported through
+``on_fallback``.
+
+Refusal contract: plans/261208-staging-bugs/reports/prod-926-refusal-contract.md
+(401/402/403 or any body with ``refusal: true`` → block, no retry, no
+on_api_error). Uses httpx.MockTransport — requests never leave the process.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "wire"))
+from span_fixtures import TRACE_ID, FakeSpan  # noqa: E402
+
+import openbox_core.client as client_module
+from openbox_core.approvals import ApprovalPoller
+from openbox_core.client import EvaluationClient
+from openbox_core.config import OpenBoxConfig
+from openbox_core.conformance.hook_preflight import CONFORMANCE_CONTEXT
+from openbox_core.context import ContextStore
+from openbox_core.contracts.events import workflow_started
+from openbox_core.contracts.otel_spans import HookType
+from openbox_core.contracts.results import Verdict
+from openbox_core.errors import (
+    GovernanceAPIError,
+    GovernanceBlockedError,
+    GovernanceRefusedError,
+    OpenBoxConfigError,
+    classify_refusal,
+)
+from openbox_core.hooks.preflight import HookRuntime
+from openbox_core.hooks.wrappers import run_governed_async, run_governed_sync
+from openbox_core.identity import AgentIdentity
+from openbox_core.runtime import OpenBoxRuntime
+
+FAIL_OPEN_LOG = "OpenBox governance unavailable — action allowed without policy evaluation (fail_open)"
+SEED_B64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+DID = "did:aip:12345678-1234-5678-1234-567812345678"
+
+QUOTA_BODY = {
+    "code": 402,
+    "message": "evaluation limit reached (1000/1000 this month). Visit Billing to activate your plan.",
+    "refusal": True,
+    "refusal_reason": "EVALUATION_CAP_REACHED",
+    "error": "quota_exceeded",
+    "current": 1000,
+    "limit": 1000,
+    "upgrade_url": "https://platform.openbox.ai/billing",
+}
+
+REFUSALS = [
+    pytest.param(402, QUOTA_BODY, "EVALUATION_CAP_REACHED", id="402-quota"),
+    pytest.param(
+        401,
+        {"code": 401, "message": "invalid token or agent identity", "refusal": True,
+         "refusal_reason": "AUTH_REJECTED"},
+        "AUTH_REJECTED",
+        id="401-auth-rejected",
+    ),
+    pytest.param(403, None, None, id="403-no-body"),
+    pytest.param(
+        503,
+        {"code": 503, "message": "refused", "refusal": True, "refusal_reason": "LICENSE_INVALID"},
+        "LICENSE_INVALID",
+        id="503-refusal-flag-wins",
+    ),
+]
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff_sleep(monkeypatch):
+    monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+
+
+class Recorder:
+    """MockTransport handler that replays ``outcomes`` (last one repeats)."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        outcome = self.outcomes[min(len(self.requests), len(self.outcomes)) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        status, body = outcome
+        if body is None:
+            return httpx.Response(status)
+        if isinstance(body, bytes):
+            return httpx.Response(status, content=body)
+        return httpx.Response(status, json=body)
+
+
+def make_client(handler, *, on_api_error="fail_open", timeout=30.0, **kw) -> EvaluationClient:
+    transport = httpx.MockTransport(handler)
+    return EvaluationClient(
+        "https://core.test",
+        "obx_test_abc",
+        on_api_error=on_api_error,
+        timeout_seconds=timeout,
+        transport=transport,
+        async_transport=transport,
+        **kw,
+    )
+
+
+# ── Refusal: always block, never retried, on_api_error ignored ────────────
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize(("status", "body", "refusal_reason"), REFUSALS)
+class TestRefusalAlwaysBlocks:
+    def test_evaluate_raises_once(self, status, body, refusal_reason, on_api_error):
+        core = Recorder((status, body))
+        with pytest.raises(GovernanceRefusedError) as exc_info:
+            make_client(core, on_api_error=on_api_error).evaluate({"x": 1})
+        err = exc_info.value
+        assert isinstance(err, GovernanceBlockedError)
+        assert err.verdict is Verdict.BLOCK
+        assert err.status_code == status
+        assert err.refusal_reason == refusal_reason
+        assert len(core.requests) == 1  # never retried
+
+    async def test_aevaluate_raises_once(self, status, body, refusal_reason, on_api_error):
+        core = Recorder((status, body))
+        with pytest.raises(GovernanceRefusedError):
+            await make_client(core, on_api_error=on_api_error).aevaluate({"x": 1})
+        assert len(core.requests) == 1
+
+
+def test_refusal_message_carries_core_message_reason_and_upgrade_url():
+    with pytest.raises(GovernanceRefusedError) as exc_info:
+        make_client(Recorder((402, QUOTA_BODY))).evaluate({"x": 1})
+    err = exc_info.value
+    assert "HTTP 402, EVALUATION_CAP_REACHED" in str(err)
+    assert "evaluation limit reached (1000/1000 this month)" in str(err)
+    assert "https://platform.openbox.ai/billing" in str(err)
+    assert err.upgrade_url == "https://platform.openbox.ai/billing"
+
+
+def test_refusal_on_non_json_body_still_blocks_by_status():
+    with pytest.raises(GovernanceRefusedError) as exc_info:
+        make_client(Recorder((402, b"<html>Payment Required</html>"))).evaluate({"x": 1})
+    assert exc_info.value.status_code == 402
+    assert exc_info.value.refusal_reason is None
+
+
+def test_reason_field_never_classifies():
+    """The licence 402 carries a lowercase ``reason``; only refusal_reason counts."""
+    body = {"code": 400, "message": "bad", "reason": "tenant_mismatch"}
+    assert classify_refusal(400, httpx.Response(400, json=body).content) is None
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_approval_poll_refusal_raises_not_pending(status):
+    core = Recorder((status, {"code": status, "message": "no", "refusal": True}))
+    poller = ApprovalPoller(make_client(core), poll_interval_seconds=0.0)
+    with pytest.raises(GovernanceRefusedError):
+        poller.wait_for_decision("wf", "run", "act")
+    assert len(core.requests) == 1
+
+
+# ── The governed action never runs on a refusal (hook + lifecycle paths) ──
+
+
+def _runtime(client, store) -> OpenBoxRuntime:
+    config = OpenBoxConfig(api_url="https://core.test", api_key="obx_test_abc")
+    return OpenBoxRuntime(config, client=client, context_store=store)
+
+
+@pytest.mark.parametrize(("status", "body", "refusal_reason"), REFUSALS)
+class TestRefusedActionRunsZeroTimes:
+    def test_sync_hook(self, status, body, refusal_reason):
+        store, calls = ContextStore(), []
+        hooks = HookRuntime(_runtime(make_client(Recorder((status, body))), store))
+        store.register_trace(TRACE_ID, CONFORMANCE_CONTEXT)
+
+        with pytest.raises(GovernanceRefusedError) as exc_info:
+            run_governed_sync(
+                hooks, lambda: calls.append(1), (), {},
+                span=FakeSpan(), hook_type=HookType.HTTP_REQUEST,
+                started_fields={"http_method": "GET", "http_url": "https://x.example/"},
+            )
+        assert calls == []
+        assert exc_info.value.refusal_reason == refusal_reason
+        assert store.is_activity_aborted(
+            CONFORMANCE_CONTEXT.workflow_id, CONFORMANCE_CONTEXT.activity_id
+        )
+
+    async def test_async_hook(self, status, body, refusal_reason):
+        store, calls = ContextStore(), []
+        hooks = HookRuntime(_runtime(make_client(Recorder((status, body))), store))
+        store.register_trace(TRACE_ID, CONFORMANCE_CONTEXT)
+
+        async def operation():
+            calls.append(1)
+
+        with pytest.raises(GovernanceRefusedError):
+            await run_governed_async(
+                hooks, operation, (), {},
+                span=FakeSpan(), hook_type=HookType.HTTP_REQUEST,
+                started_fields={"http_method": "GET", "http_url": "https://x.example/"},
+            )
+        assert calls == []
+
+    def test_lifecycle_routes_through_adapter(self, status, body, refusal_reason):
+        runtime = _runtime(make_client(Recorder((status, body))), ContextStore())
+        event = workflow_started(workflow_id="wf", run_id="run", workflow_type="Agent")
+        with pytest.raises(GovernanceRefusedError) as exc_info:
+            runtime.evaluate_lifecycle(event)
+        assert exc_info.value.status_code == status
+
+    async def test_async_lifecycle_routes_through_adapter(self, status, body, refusal_reason):
+        runtime = _runtime(make_client(Recorder((status, body))), ContextStore())
+        event = workflow_started(workflow_id="wf", run_id="run", workflow_type="Agent")
+        with pytest.raises(GovernanceRefusedError):
+            await runtime.aevaluate_lifecycle(event)
+
+
+# ── Outage: retried within the budget, then on_api_error ──────────────────
+
+
+class TestTimeoutRetriedThenFailOpenIsLoud:
+    def test_timeout_retried_then_allowed_with_error_log_and_callback(self, caplog):
+        core = Recorder(httpx.ReadTimeout("slow"))
+        fallbacks = []
+        client = make_client(core, on_fallback=fallbacks.append)
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = client.evaluate({"x": 1})
+
+        assert len(core.requests) == client_module._EVALUATE_MAX_ATTEMPTS
+        assert result.verdict is Verdict.ALLOW
+        assert result.fallback_used is True
+        assert "ReadTimeout" in result.reason
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert any(FAIL_OPEN_LOG in r.getMessage() for r in errors)
+        assert fallbacks == [result]
+
+    async def test_async_timeout_retried_then_allowed(self, caplog):
+        core = Recorder(httpx.ConnectTimeout("slow"))
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = await make_client(core).aevaluate({"x": 1})
+        assert len(core.requests) == client_module._EVALUATE_MAX_ATTEMPTS
+        assert result.fallback_used is True
+        assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
+
+    def test_timeout_retried_then_fail_closed_raises(self):
+        core = Recorder(httpx.ReadTimeout("slow"))
+        with pytest.raises(GovernanceAPIError, match="ReadTimeout"):
+            make_client(core, on_api_error="fail_closed").evaluate({"x": 1})
+        assert len(core.requests) == client_module._EVALUATE_MAX_ATTEMPTS
+
+    def test_timeout_then_success_returns_real_verdict(self):
+        core = Recorder(httpx.ReadTimeout("slow"), (200, {"verdict": "block", "reason": "no"}))
+        result = make_client(core).evaluate({"x": 1})
+        assert result.verdict is Verdict.BLOCK
+        assert result.fallback_used is False
+        assert len(core.requests) == 2
+
+    def test_retries_share_one_idempotency_key_and_are_resigned(self):
+        core = Recorder(httpx.ConnectError("down"), (200, {"verdict": "allow"}))
+        identity = AgentIdentity.from_private_key(DID, SEED_B64)
+        make_client(core, identity=identity).evaluate({"x": 1})
+        first, second = core.requests
+        assert first.headers["Idempotency-Key"] == second.headers["Idempotency-Key"]
+        assert first.content == second.content  # same body ⇒ Core replays, never 409
+        assert first.headers["x-openbox-agent-nonce"] != second.headers["x-openbox-agent-nonce"]
+
+    def test_attempts_and_backoff_stay_within_the_timeout_budget(self, monkeypatch):
+        """Each attempt that times out burns its whole share; the retries plus
+        the real backoff still finish inside timeout_seconds."""
+        monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.2)
+
+        class FakeClock:
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        clock = FakeClock()
+        monkeypatch.setattr(client_module, "time", clock)
+
+        def handler(request):
+            clock.now += request.extensions["timeout"]["read"]
+            raise httpx.ReadTimeout("slow")
+
+        result = make_client(handler, timeout=3.0).evaluate({"x": 1})
+        assert result.fallback_used is True
+        assert "after 3 attempts" in result.reason
+        assert clock.now <= 3.0 + 1e-9
+
+    def test_no_retry_when_budget_cannot_cover_the_backoff(self, monkeypatch):
+        monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 5.0)
+        core = Recorder(httpx.ConnectError("down"))
+        make_client(core, timeout=1.0).evaluate({"x": 1})
+        assert len(core.requests) == 1
+
+    def test_sdk_error_while_resigning_a_retry_is_not_an_outage(self, monkeypatch):
+        """A signing/config failure on attempt 2 propagates; it never fails open."""
+        client = make_client(Recorder(httpx.ConnectError("down")))
+        real_prepared, calls = client._prepared, []
+
+        def prepared(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                raise OpenBoxConfigError("key unreadable")
+            return real_prepared(*args, **kwargs)
+
+        monkeypatch.setattr(client, "_prepared", prepared)
+        with pytest.raises(OpenBoxConfigError):
+            client.evaluate({"x": 1})
+
+    def test_failing_callback_never_changes_the_outcome(self, caplog):
+        def boom(_result):
+            raise RuntimeError("observer down")
+
+        result = make_client(Recorder(httpx.ConnectError("down")), on_fallback=boom).evaluate(
+            {"x": 1}
+        )
+        assert result.fallback_used is True
+
+    def test_runtime_wires_config_on_fallback(self):
+        fallbacks = []
+        config = OpenBoxConfig(
+            api_url="https://core.test", api_key="obx_test_abc", on_fallback=fallbacks.append
+        )
+        runtime = OpenBoxRuntime(config)
+        assert runtime.client._on_fallback == fallbacks.append
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_5xx_retried_then_follows_on_api_error(status, caplog):
+    core = Recorder((status, {"code": status, "message": "upstream down"}))
+    with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+        result = make_client(core).evaluate({"x": 1})
+    assert len(core.requests) == client_module._EVALUATE_MAX_ATTEMPTS
+    assert result.fallback_used is True
+    assert f"HTTP {status}: upstream down" in result.reason
+    assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
+
+
+def test_503_then_success():
+    core = Recorder((503, None), (200, {"verdict": "allow"}))
+    result = make_client(core).evaluate({"x": 1})
+    assert result.fallback_used is False
+    assert len(core.requests) == 2
+
+
+# ── Other 4xx: request errors — not retried, follow on_api_error ─────────
+
+
+@pytest.mark.parametrize("status", [400, 404, 409, 413, 422])
+class TestOtherClientErrors:
+    def test_fail_open_not_retried_and_logged_at_error(self, status, caplog):
+        core = Recorder((status, {"code": status, "message": "invalid event_type"}))
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = make_client(core).evaluate({"x": 1})
+        assert len(core.requests) == 1
+        assert result.verdict is Verdict.ALLOW
+        assert result.fallback_used is True
+        assert f"HTTP {status}: invalid event_type" in result.reason
+        assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
+
+    def test_fail_closed_raises(self, status):
+        core = Recorder((status, None))
+        with pytest.raises(GovernanceAPIError, match=f"HTTP {status}"):
+            make_client(core, on_api_error="fail_closed").evaluate({"x": 1})
+        assert len(core.requests) == 1
+
+
+# ── A normal verdict is unchanged ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("verdict", ["allow", "constrain", "require_approval", "block", "halt"])
+def test_normal_verdict_unchanged(verdict, caplog):
+    core = Recorder((200, {"verdict": verdict, "reason": "policy"}))
+    with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+        result = make_client(core).evaluate({"x": 1})
+    assert result.verdict.value == verdict
+    assert result.fallback_used is False
+    assert len(core.requests) == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]

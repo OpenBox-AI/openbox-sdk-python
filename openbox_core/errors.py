@@ -12,6 +12,7 @@ Hierarchy:
     │   ├── OpenBoxNetworkError
     │   └── OpenBoxInsecureURLError
     ├── GovernanceBlockedError      # hook/activity verdict BLOCK
+    │   └── GovernanceRefusedError  # Core refused to evaluate (401/402/403, refusal: true)
     ├── GovernanceHaltError         # verdict HALT (framework-level termination)
     ├── GovernanceAPIError          # governance API failure (fail_closed)
     ├── GuardrailsValidationError   # guardrails validation_passed=False
@@ -22,7 +23,7 @@ Hierarchy:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .contracts.results import Verdict
@@ -37,6 +38,9 @@ __all__ = [
     "OpenBoxSigningError",
     "map_signing_error",
     "GovernanceBlockedError",
+    "GovernanceRefusedError",
+    "classify_refusal",
+    "error_body_message",
     "GovernanceHaltError",
     "GovernanceAPIError",
     "GuardrailsValidationError",
@@ -251,6 +255,127 @@ class GovernanceBlockedError(OpenBoxError):
         self.reason = reason
         self.url = url
         super().__init__(f"Governance {self.verdict.value}: {reason}")
+
+
+class GovernanceRefusedError(GovernanceBlockedError):
+    """Core deliberately refused to evaluate the request.
+
+    A refusal is HTTP 401/402/403, or any response body carrying
+    ``refusal: true`` (bad key, evaluation cap reached, invalid licence). The
+    same request gets the same answer until something outside the SDK
+    changes, so it always blocks — it is never retried and ``on_api_error``
+    never turns it into an ALLOW. Build one with :func:`classify_refusal`.
+
+    Attributes:
+        status_code: HTTP status Core answered with.
+        refusal_reason: Core's stable UPPER_SNAKE code (e.g.
+            ``EVALUATION_CAP_REACHED``), or None when the body carried none.
+        upgrade_url: Where the user can lift a plan limit, when Core sent one.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        refusal_reason: str | None = None,
+        upgrade_url: str | None = None,
+    ):
+        self.status_code = status_code
+        self.refusal_reason = refusal_reason
+        self.upgrade_url = upgrade_url
+        super().__init__("block", message)
+
+    def to_result(self) -> Any:
+        """BLOCK-shaped ``EvaluationResult`` for adapter enforcement paths."""
+        from .contracts.results import EvaluationResult, Verdict
+
+        return EvaluationResult(
+            verdict=Verdict.BLOCK,
+            reason=self.reason,
+            raw={
+                "refusal": True,
+                "refusal_reason": self.refusal_reason,
+                "status_code": self.status_code,
+                "upgrade_url": self.upgrade_url,
+            },
+        )
+
+    @classmethod
+    def from_result(cls, result: Any) -> GovernanceRefusedError | None:
+        """Inverse of :meth:`to_result`; None when ``result`` is not a refusal."""
+        raw = getattr(result, "raw", None) or {}
+        if raw.get("refusal") is not True:
+            return None
+        return cls(
+            result.reason or "OpenBox Core refused the request",
+            status_code=raw.get("status_code"),
+            refusal_reason=raw.get("refusal_reason"),
+            upgrade_url=raw.get("upgrade_url"),
+        )
+
+
+# Statuses Core uses for a deliberate refusal on the governance routes.
+REFUSAL_STATUS_CODES = frozenset({401, 402, 403})
+
+
+def _error_body(body: bytes | str | None) -> dict[str, Any]:
+    """Core's error body as a dict, leniently: ``{}`` when absent or not a JSON
+    object. Values are mixed-type (``code`` is a number, ``refusal`` a bool)."""
+    import json
+
+    if not body:
+        return {}
+    try:
+        data = json.loads(body if isinstance(body, str) else body.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _text(value: Any) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def error_body_message(body: bytes | str | None) -> str | None:
+    """Core's human-readable ``message`` from an error body, if any."""
+    return _text(_error_body(body).get("message"))
+
+
+def classify_refusal(
+    status_code: int, body: bytes | str | None, *, detail: str | None = None
+) -> GovernanceRefusedError | None:
+    """Return the refusal error for a Core response, or None when it is not one.
+
+    A refusal is status 401/402/403, or ANY body with ``refusal: true`` — the
+    flag wins over the status class, so a 5xx carrying it is still a refusal.
+    A missing or non-JSON body still classifies by status. Never reads the
+    ``reason`` field: it means different things in different bodies.
+
+    ``detail`` is appended to the message (e.g. the SDK's own auth guidance).
+    """
+    data = _error_body(body)
+    flag = data.get("refusal")
+    flagged = flag is True or (isinstance(flag, str) and flag.strip().lower() == "true")
+    if status_code not in REFUSAL_STATUS_CODES and not flagged:
+        return None
+    refusal_reason = _text(data.get("refusal_reason"))
+    upgrade_url = _text(data.get("upgrade_url"))
+    head = f"HTTP {status_code}" + (f", {refusal_reason}" if refusal_reason else "")
+    message = f"OpenBox Core refused the request ({head})"
+    core_message = _text(data.get("message"))
+    if core_message:
+        message += f": {core_message}"
+    if detail:
+        message += f" — {detail}"
+    if upgrade_url:
+        message += f" Upgrade: {upgrade_url}"
+    return GovernanceRefusedError(
+        message,
+        status_code=status_code,
+        refusal_reason=refusal_reason,
+        upgrade_url=upgrade_url,
+    )
 
 
 class GovernanceHaltError(OpenBoxError):

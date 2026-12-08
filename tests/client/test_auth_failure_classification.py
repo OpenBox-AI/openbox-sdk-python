@@ -1,6 +1,10 @@
 """401/403 fail closed for evaluate/approval/validate, regardless of
 on_api_error (proposal §13.6). A revoked/invalid credential must never
 produce a fallback ALLOW or be laundered into "still pending".
+
+On the governed routes (evaluate/approval) a 401/403 is a Core REFUSAL: it
+raises ``GovernanceRefusedError`` whose ``__cause__`` is the typed auth error,
+so the signing ``reason_code`` stays reachable.
 """
 
 from __future__ import annotations
@@ -12,7 +16,12 @@ from identity_fixtures import make_okta_identity
 from openbox_core.approvals import ApprovalPoller
 from openbox_core.client import EvaluationClient
 from openbox_core.contracts.results import Verdict
-from openbox_core.errors import GovernanceAPIError, OpenBoxAuthError, OpenBoxSigningError
+from openbox_core.errors import (
+    GovernanceAPIError,
+    GovernanceRefusedError,
+    OpenBoxAuthError,
+    OpenBoxSigningError,
+)
 
 
 def _client(handler, *, on_api_error="fail_open", identity=None) -> EvaluationClient:
@@ -34,23 +43,27 @@ class TestEvaluateNeverFallsOpenOnAuthFailure:
         def handler(request):
             return httpx.Response(status, json={"error": "revoked"})
 
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError) as exc_info:
             _client(handler, on_api_error=on_api_error).evaluate({"x": 1})
+        assert exc_info.value.status_code == status
+        assert isinstance(exc_info.value.__cause__, OpenBoxAuthError)
 
     def test_signed_request_raises_with_reason_code(self, status, on_api_error):
         def handler(request):
             return httpx.Response(status, json={"reason_code": "assertion_signature_invalid"})
 
         identity = make_okta_identity()
-        with pytest.raises(OpenBoxSigningError, match="assertion_signature_invalid") as exc_info:
+        with pytest.raises(GovernanceRefusedError, match="assertion_signature_invalid") as exc_info:
             _client(handler, on_api_error=on_api_error, identity=identity).evaluate({"x": 1})
-        assert exc_info.value.reason_code == "assertion_signature_invalid"
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, OpenBoxSigningError)
+        assert cause.reason_code == "assertion_signature_invalid"
 
     async def test_async_raises(self, status, on_api_error):
         def handler(request):
             return httpx.Response(status)
 
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError):
             await _client(handler, on_api_error=on_api_error).aevaluate({"x": 1})
 
 
@@ -87,7 +100,7 @@ class TestApprovalNeverLaundersAuthFailureIntoPending:
         def handler(request):
             return httpx.Response(status, json={"error": "revoked"})
 
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError):
             _client(handler).poll_approval("wf", "run", "act")
 
     def test_signed_request_raises_with_reason_code(self, status):
@@ -95,14 +108,15 @@ class TestApprovalNeverLaundersAuthFailureIntoPending:
             return httpx.Response(status, json={"reason_code": "proof_replayed"})
 
         identity = make_okta_identity()
-        with pytest.raises(OpenBoxSigningError, match="proof_replayed"):
+        with pytest.raises(GovernanceRefusedError, match="proof_replayed") as exc_info:
             _client(handler, identity=identity).poll_approval("wf", "run", "act")
+        assert isinstance(exc_info.value.__cause__, OpenBoxSigningError)
 
     async def test_async_raises(self, status):
         def handler(request):
             return httpx.Response(status)
 
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError):
             await _client(handler).apoll_approval("wf", "run", "act")
 
 
@@ -133,7 +147,7 @@ class TestApprovalPollerPropagatesAuthFailures:
             return httpx.Response(401, json={"error": "revoked"})
 
         poller = ApprovalPoller(_client(handler), poll_interval_seconds=0.0)
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError):
             poller.wait_for_decision("wf", "run", "act")
 
     async def test_await_decision_propagates_401(self):
@@ -141,7 +155,7 @@ class TestApprovalPollerPropagatesAuthFailures:
             return httpx.Response(401, json={"error": "revoked"})
 
         poller = ApprovalPoller(_client(handler), poll_interval_seconds=0.0)
-        with pytest.raises(OpenBoxAuthError):
+        with pytest.raises(GovernanceRefusedError):
             await poller.await_decision("wf", "run", "act")
 
 

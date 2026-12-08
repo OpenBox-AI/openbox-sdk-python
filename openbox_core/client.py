@@ -20,16 +20,26 @@ Transport rules:
 - Signed requests send ``content=body_bytes`` — NEVER ``json=`` (client-side
   re-serialization breaks Core's body-hash verification).
 - ``httpx`` is imported lazily so this module never taints pure import paths.
-- Fail modes apply to NETWORK errors only — contract violations raise before
-  any send (see gate.py) and are never converted to fail-open ALLOWs:
+- A REFUSAL (HTTP 401/402/403, or any body with ``refusal: true``) on
+  evaluate/approval always raises ``GovernanceRefusedError`` (a
+  ``GovernanceBlockedError``) carrying Core's ``message``, ``refusal_reason``
+  and status. It is never retried and ``on_api_error`` never applies — the
+  same request gets the same answer until a key, plan or licence changes.
+- An OUTAGE (timeout, network error, 5xx) on evaluate is retried with backoff;
+  every attempt shares the client's ``timeout_seconds`` budget, so retries
+  never stretch the worst-case latency. Each attempt is re-signed (nonces are
+  single-use) and carries one ``Idempotency-Key`` so Core answers a retry of
+  an already-applied event with the original verdict.
+- Other 4xx (400/404/409/413/422) are request errors: not retried.
+- After that, ``on_api_error`` applies — contract violations raise before any
+  send (see gate.py) and are never converted to fail-open ALLOWs:
     * fail_open (default): return allow-shaped ``EvaluationResult`` with
-      ``fallback_used=True`` (callers can tell it apart from a policy ALLOW).
+      ``fallback_used=True``, log it at ERROR and call ``on_fallback`` — a
+      fail-open is never silent.
     * fail_closed: raise ``GovernanceAPIError`` (adapters map to native
       halt/block behavior).
-- 401/403 are AUTHENTICATION failures, never network errors (proposal
-  §13.6): evaluate/approval/validate/handoff/transition-preflight all raise
-  an actionable typed error regardless of ``on_api_error`` — they never
-  produce a fallback ALLOW and never launder into "still pending".
+- validate/handoff/transition-preflight still raise the typed auth errors
+  on 401/403 — they are setup calls, not governed actions.
 """
 
 from __future__ import annotations
@@ -37,6 +47,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
+import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -46,7 +59,10 @@ from .errors import (
     GovernanceAPIError,
     OpenBoxAuthError,
     OpenBoxConfigError,
+    OpenBoxError,
     OpenBoxNetworkError,
+    classify_refusal,
+    error_body_message,
     map_signing_error,
 )
 from .identity import AgentIdentity, build_auth_headers, prepare_signed_request
@@ -84,10 +100,30 @@ __all__ = [
     "WORKLOAD_TRANSITION_BOOTSTRAP_PATH_V3",
     "WORKLOAD_TRANSITION_PROOF_PATH_V3",
     "EvaluationClient",
+    "FAIL_OPEN_LOG_MESSAGE",
+    "IDEMPOTENCY_HEADER",
+    "asend_with_outage_retry",
     "check_expiration",
+    "send_with_outage_retry",
+    "status_detail",
 ]
 
 logger = logging.getLogger(__name__)
+
+# Logged at ERROR every time fail_open lets an action run ungoverned.
+FAIL_OPEN_LOG_MESSAGE = (
+    "OpenBox governance unavailable — action allowed without policy evaluation "
+    "(fail_open): %s"
+)
+
+# Evaluate outage retry. All attempts share ``timeout_seconds``: each attempt
+# gets an even share of what is left, and a backoff sleep only happens when
+# at least as much budget would remain for the next attempt.
+# ponytail: even split — a Core that needs more than timeout/3 to answer now
+# times out where one long attempt used to succeed; raise timeout_seconds then.
+_EVALUATE_MAX_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 0.2  # doubles per retry
+IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 # v1 (OpenBox DID / inferred legacy_unsigned) routes — byte-compatible, unchanged.
 EVALUATE_PATH = "/api/v1/governance/evaluate"
@@ -151,6 +187,112 @@ def _extract_reason_code(body: bytes | None) -> str | None:
     return code if isinstance(code, str) else None
 
 
+def _attempt_timeout(deadline: float, attempt: int) -> float:
+    """Even share of the remaining budget across the attempts still allowed."""
+    remaining = max(deadline - time.monotonic(), 0.001)
+    return remaining / (_EVALUATE_MAX_ATTEMPTS - attempt + 1)
+
+
+def _retry_delay(deadline: float, attempt: int) -> float | None:
+    """Backoff before the next attempt, or None when out of attempts/budget."""
+    if attempt >= _EVALUATE_MAX_ATTEMPTS:
+        return None
+    delay = _RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
+    # Retry only if the next attempt would get at least as long as the wait.
+    if deadline - time.monotonic() < 2 * delay:
+        return None
+    return delay
+
+
+def status_detail(response: Any) -> str:
+    """``HTTP <status>[: <Core message>]`` for logs and fallback reasons."""
+    message = error_body_message(response.content)
+    return f"HTTP {response.status_code}" + (f": {message}" if message else "")
+
+
+def _error_failure(error: Exception) -> tuple[str, bool]:
+    """``(reason, retryable)`` for an exception raised while sending.
+
+    Timeouts and connection/protocol errors are outages (retried); anything
+    else is not a transport problem, so retrying would only repeat it.
+    """
+    import httpx
+
+    reason = f"Governance API unreachable ({type(error).__name__}): {error}"
+    return reason, isinstance(error, httpx.TransportError)
+
+
+def _outage_reason(response: Any) -> str | None:
+    """Reason for a 5xx outage; None when the response is the caller's to
+    handle (a verdict, a refusal — even a 5xx carrying ``refusal: true`` — or
+    a request error)."""
+    status = response.status_code
+    if status < 500 or classify_refusal(status, response.content) is not None:
+        return None
+    return f"Governance API error: {status_detail(response)}"
+
+
+def _give_up(reason: str, attempt: int) -> GovernanceAPIError:
+    if attempt > 1:
+        reason = f"{reason} (after {attempt} attempts)"
+    return GovernanceAPIError(reason)
+
+
+def send_with_outage_retry(send: Callable[[float], Any], timeout_seconds: float) -> Any:
+    """Run ``send(attempt_timeout)`` and retry outages inside ``timeout_seconds``.
+
+    ``send`` performs ONE attempt and returns the httpx response; it must
+    re-sign each time (nonces are single-use). Returns the first response that
+    is not an outage — verdicts, refusals and request errors are the caller's
+    to classify. Raises ``GovernanceAPIError`` once the outage outlasts the
+    attempts or the budget; the caller then applies ``on_api_error``.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
+        try:
+            response = send(_attempt_timeout(deadline, attempt))
+        except OpenBoxError:
+            raise  # the SDK's own signing/config/identity errors are not outages
+        except Exception as e:  # network layer
+            reason, retryable = _error_failure(e)
+        else:
+            outage = _outage_reason(response)
+            if outage is None:
+                return response
+            reason, retryable = outage, True
+        delay = _retry_delay(deadline, attempt) if retryable else None
+        if delay is None:
+            raise _give_up(reason, attempt)
+        logger.warning("%s — retrying in %.2fs (attempt %d)", reason, delay, attempt)
+        time.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def asend_with_outage_retry(
+    send: Callable[[float], Awaitable[Any]], timeout_seconds: float
+) -> Any:
+    """Async :func:`send_with_outage_retry`."""
+    deadline = time.monotonic() + timeout_seconds
+    for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
+        try:
+            response = await send(_attempt_timeout(deadline, attempt))
+        except OpenBoxError:
+            raise  # the SDK's own signing/config/identity errors are not outages
+        except Exception as e:
+            reason, retryable = _error_failure(e)
+        else:
+            outage = _outage_reason(response)
+            if outage is None:
+                return response
+            reason, retryable = outage, True
+        delay = _retry_delay(deadline, attempt) if retryable else None
+        if delay is None:
+            raise _give_up(reason, attempt)
+        logger.warning("%s — retrying in %.2fs (attempt %d)", reason, delay, attempt)
+        await asyncio.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class EvaluationClient:
     """HTTP client for the OpenBox Core governance API (sync + async).
 
@@ -173,6 +315,7 @@ class EvaluationClient:
         sdk_language: str = DEFAULT_SDK_LANGUAGE,
         transport: Any = None,
         async_transport: Any = None,
+        on_fallback: Callable[[EvaluationResult], None] | None = None,
     ):
         """Args:
         api_url: Core base URL (no trailing slash needed).
@@ -199,6 +342,9 @@ class EvaluationClient:
             X-OpenBox-SDK-Version as openbox-{engine}-{language}-v{version}.
         transport/async_transport: Optional httpx transports (tests inject
             ``httpx.MockTransport`` here; production leaves them None).
+        on_fallback: Called with the fallback ``EvaluationResult`` every time
+            fail_open lets an action run without a policy decision. A failing
+            callback is logged, never allowed to change the outcome.
         """
         if on_api_error not in ("fail_open", "fail_closed"):
             raise ValueError(
@@ -240,6 +386,7 @@ class EvaluationClient:
         self._sdk_language = sdk_language
         self._transport = transport
         self._async_transport = async_transport
+        self._on_fallback = on_fallback
         self._sync_client: Any = None
         self._async_client: Any = None
 
@@ -815,38 +962,67 @@ class EvaluationClient:
     def evaluate(self, payload: dict) -> EvaluationResult:
         """POST a governance event; parse the verdict.
 
-        401/403 always raise (fails closed regardless of ``on_api_error`` —
-        an authentication failure is never a network error). Other NETWORK
-        errors never raise under fail_open — they return a
-        ``fallback_used=True`` ALLOW."""
-        url, headers, body = self._prepared(
+        A refusal (401/402/403 or ``refusal: true``) raises
+        ``GovernanceRefusedError`` regardless of ``on_api_error``. An outage
+        is retried within the timeout budget, then follows ``on_api_error``:
+        fail_open returns a ``fallback_used=True`` ALLOW (logged at ERROR)."""
+        idempotency_key = uuid.uuid4().hex
+        # Identity/token I/O happens on this first prepare, outside the budget.
+        first: tuple[str, dict, bytes] | None = self._prepared(
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
         )
+
+        def send(attempt_timeout: float) -> Any:
+            nonlocal first
+            # Re-signed per attempt: v1 nonces and v2 jtis are single-use.
+            url, headers, body = first or self._prepared(
+                "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+            )
+            first = None
+            headers[IDEMPOTENCY_HEADER] = idempotency_key
+            return self._sync().post(url, content=body, headers=headers, timeout=attempt_timeout)
+
         try:
-            response = self._sync().post(url, content=body, headers=headers)
-        except Exception as e:  # network layer
-            return self._network_failure(f"Governance API unreachable: {e}")
-        return self._parse_evaluate_response(response)
+            response = send_with_outage_retry(send, self._timeout)
+        except GovernanceAPIError as e:
+            return self._network_failure(str(e))
+        return self._evaluate_outcome(response)
 
     async def aevaluate(self, payload: dict) -> EvaluationResult:
         """Async :meth:`evaluate`."""
-        url, headers, body = await self._aprepared(
+        idempotency_key = uuid.uuid4().hex
+        first: tuple[str, dict, bytes] | None = await self._aprepared(
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
         )
+
+        async def send(attempt_timeout: float) -> Any:
+            nonlocal first
+            url, headers, body = first or await self._aprepared(
+                "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+            )
+            first = None
+            headers[IDEMPOTENCY_HEADER] = idempotency_key
+            return await self._async().post(
+                url, content=body, headers=headers, timeout=attempt_timeout
+            )
+
         try:
-            response = await self._async().post(url, content=body, headers=headers)
-        except Exception as e:
-            return self._network_failure(f"Governance API unreachable: {e}")
-        return self._parse_evaluate_response(response)
+            response = await asend_with_outage_retry(send, self._timeout)
+        except GovernanceAPIError as e:
+            return self._network_failure(str(e))
+        return self._evaluate_outcome(response)
+
+    def _evaluate_outcome(self, response: Any) -> EvaluationResult:
+        """Refusal → raise; verdict → parse; request error → on_api_error."""
+        self._raise_if_refused(response)
+        if response.status_code < 400:
+            return self._parse_evaluate_response(response)
+        # 400/404/409/413/422: the same request fails the same way — not retried.
+        return self._network_failure(
+            f"Governance API rejected the request: {status_detail(response)}"
+        )
 
     def _parse_evaluate_response(self, response: Any) -> EvaluationResult:
-        if response.status_code in (401, 403):
-            raise self._classify_auth_failure(
-                response,
-                signed=self._identity is not None or self._workload_document is not None,
-            )
-        if response.status_code >= 400:
-            return self._network_failure(f"Governance API error: HTTP {response.status_code}")
         try:
             data = response.json()
         except Exception as e:
@@ -856,12 +1032,43 @@ class EvaluationClient:
             logger.info(f"Governance blocked: {result.reason} (policy: {result.policy_id})")
         return result
 
+    def _raise_if_refused(self, response: Any) -> None:
+        """Raise ``GovernanceRefusedError`` when Core refused the request.
+
+        Ignores ``on_api_error`` by design: a refusal is a decision, not an
+        outage. A 401/403 chains the SDK's typed auth error as ``__cause__``
+        (its signing ``reason_code`` stays reachable) and appends its guidance.
+        """
+        status = response.status_code
+        cause = None
+        if status in (401, 403):
+            cause = self._classify_auth_failure(
+                response,
+                signed=self._identity is not None or self._workload_document is not None,
+            )
+        refusal = classify_refusal(
+            status, response.content, detail=str(cause) if cause is not None else None
+        )
+        if refusal is None:
+            return
+        logger.error("OpenBox Core refused the request — action blocked: %s", refusal.reason)
+        raise refusal from cause
+
     def _network_failure(self, reason: str) -> EvaluationResult:
-        """Apply the on_api_error policy to a NETWORK failure."""
-        logger.warning(reason)
+        """Apply the on_api_error policy to an outage or request error."""
         if self._on_api_error == "fail_closed":
+            logger.error(
+                "OpenBox governance unavailable — action blocked (fail_closed): %s", reason
+            )
             raise GovernanceAPIError(reason)
-        return EvaluationResult.fallback_allow(reason)
+        logger.error(FAIL_OPEN_LOG_MESSAGE, reason)
+        result = EvaluationResult.fallback_allow(reason)
+        if self._on_fallback is not None:
+            try:
+                self._on_fallback(result)
+            except Exception:
+                logger.exception("OpenBox on_fallback callback raised; ignoring it")
+        return result
 
     # ── Approval polling ──────────────────────────────────────────────────
 
@@ -870,10 +1077,10 @@ class EvaluationClient:
     ) -> ApprovalResult | None:
         """Poll HITL approval status once.
 
-        401/403 always raise (fails closed — an authentication failure must
-        never be laundered into "still pending"). A genuine network/transport
-        failure or non-200 still returns ``None`` (callers treat that as
-        still-pending and retry)."""
+        A refusal (401/402/403 or ``refusal: true``) always raises
+        ``GovernanceRefusedError`` — it must never be laundered into "still
+        pending". A genuine network/transport failure or other non-200 still
+        returns ``None`` (callers treat that as still-pending and retry)."""
         payload = {"workflow_id": workflow_id, "run_id": run_id, "activity_id": activity_id}
         url, headers, body = self._prepared(
             "POST", APPROVAL_PATH, APPROVAL_PATH_V2, payload, v3_path=APPROVAL_PATH_V3
@@ -901,11 +1108,9 @@ class EvaluationClient:
         return self._parse_approval_response(response)
 
     def _parse_approval_response(self, response: Any) -> ApprovalResult | None:
-        if response.status_code in (401, 403):
-            raise self._classify_auth_failure(
-                response,
-                signed=self._identity is not None or self._workload_document is not None,
-            )
+        # A refusal must never be laundered into "still pending" and polled
+        # until the approval window expires.
+        self._raise_if_refused(response)
         if response.status_code != 200:
             logger.warning(f"Failed to get approval status: HTTP {response.status_code}")
             return None
