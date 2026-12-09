@@ -37,14 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   may be `async`: `aevaluate` awaits it, `evaluate` schedules it on the running
   event loop or runs it to completion when there is none. A callback that
   raises `Exception` is logged and never changes the outcome.
-- **A malformed 200 blocks (PROD-293).** A 2xx evaluate response that is not a
-  JSON object, or carries no `verdict` (`action` for v1.0) in the known
-  vocabulary, is a contract violation: it is logged at ERROR and returns a
-  BLOCK under every `on_api_error`, without calling `on_fallback`. It used to
-  read as a silent ALLOW (a missing or unknown verdict defaulted to ALLOW),
-  even under `fail_closed`. `EvaluationResult.from_dict` itself stays lenient;
-  the strict check is the new `openbox_core.contracts.results.parse_wire_verdict`.
-  An approval poll answer with no decision is still pending, as before.
+- **A malformed 200 blocks (PROD-293).** A 2xx evaluate response is parsed by
+  one strict parser, `openbox_core.contracts.results.parse_wire_verdict`, whose
+  verdict is the one returned. Exact values only: `verdict` must be exactly
+  `allow`, `constrain`, `require_approval`, `block` or `halt` — no trimming,
+  case folding or aliases, and null is not a value. Only a body with no
+  `verdict` key at all (a Core older than 2026-01-23 sent `action` alone) falls
+  back to `action`, and only when it is exactly one of those five or
+  `continue`/`stop`/`require-approval`. Anything else — not a JSON object, a
+  padded `" block "`, `"Block"`, `{"verdict": null, "action": "continue"}` — is a
+  contract violation: logged at ERROR, a BLOCK under every `on_api_error`, and
+  no `on_fallback`. It used to read as a silent ALLOW, even under
+  `fail_closed`. `EvaluationResult.from_dict` itself stays lenient. Approval
+  answers use the same exact spelling: anything else, a padded `" allow "`
+  included, is still pending.
 - **A credential failure always blocks.** A failure to obtain or attach
   credentials — signing key error, workload bootstrap or token exchange
   unreachable, rejected or timing out — raises under every `on_api_error`; it

@@ -595,6 +595,27 @@ MALFORMED_200 = [
     pytest.param({"verdict": "BLOCKED"}, id="unknown-uppercase"),
     pytest.param({"verdict": 3}, id="numeric-verdict"),
     pytest.param({"action": "monitor"}, id="unknown-action"),
+    # Exact values only: no trimming, no case folding, no aliases in ``verdict``.
+    pytest.param({"verdict": " block "}, id="padded-block"),
+    pytest.param({"verdict": "Block "}, id="mixed-case-padded"),
+    pytest.param({"verdict": " halt"}, id="leading-space-halt"),
+    pytest.param({"verdict": "Block"}, id="mixed-case"),
+    pytest.param({"verdict": "ALLOW"}, id="upper-case"),
+    pytest.param({"verdict": "allow\n"}, id="trailing-newline"),
+    pytest.param({"verdict": "require-approval"}, id="alias-in-verdict"),
+    pytest.param({"verdict": "continue"}, id="legacy-in-verdict"),
+    # A null/empty verdict is never sent by any Core: the action fallback is
+    # only for a body with no verdict key at all.
+    pytest.param({"verdict": None, "action": "continue"}, id="null-verdict-with-action"),
+    pytest.param({"verdict": "", "action": "continue"}, id="empty-verdict-with-action"),
+    pytest.param({"action": " continue"}, id="padded-legacy-action"),
+    pytest.param({"action": "Continue"}, id="mixed-case-legacy-action"),
+    # Names that look like members/prototypes, not values.
+    pytest.param({"verdict": "__proto__"}, id="proto"),
+    pytest.param({"verdict": "constructor"}, id="constructor"),
+    pytest.param({"verdict": "toString"}, id="toString"),
+    pytest.param({"verdict": "ALLOW_"}, id="enum-name-like"),
+    pytest.param({"verdict": "Verdict.ALLOW"}, id="enum-repr"),
     pytest.param([{"verdict": "allow"}], id="not-an-object"),
     pytest.param(b"<html>ok</html>", id="not-json"),
 ]
@@ -626,14 +647,41 @@ class TestMalformed200Blocks:
 @pytest.mark.parametrize(
     ("body", "verdict"),
     [
+        # A Core older than 2026-01-23 sent only ``action`` (no verdict key).
         ({"action": "continue"}, Verdict.ALLOW),
         ({"action": "stop"}, Verdict.HALT),
-        ({"verdict": "require-approval"}, Verdict.REQUIRE_APPROVAL),
-        ({"verdict": "Request_Approval"}, Verdict.REQUIRE_APPROVAL),
+        ({"action": "require-approval"}, Verdict.REQUIRE_APPROVAL),
+        ({"action": "block"}, Verdict.BLOCK),
+        # Today's Core sends both; ``verdict`` wins, ``action`` is ignored.
+        ({"verdict": "block", "action": "allow"}, Verdict.BLOCK),
+        ({"verdict": "allow", "action": "block"}, Verdict.ALLOW),
     ],
 )
-def test_v1_aliases_are_still_verdicts(body, verdict):
+def test_exact_verdicts_and_legacy_action(body, verdict):
     assert make_client(Recorder((200, body))).evaluate({"x": 1}).verdict is verdict
+
+
+@pytest.mark.parametrize("value", ["allow", "constrain", "require_approval", "block", "halt"])
+def test_the_strict_verdict_is_the_one_returned(value):
+    """The returned verdict comes from parse_wire_verdict, never a second
+    (lenient) parse that could disagree with it."""
+    result = make_client(Recorder((200, {"verdict": value, "action": "allow"}))).evaluate({"x": 1})
+    assert result.verdict.value == value
+    assert result.raw["verdict"] == value
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"action": " allow "}, {"action": "Allow"}, {"action": "ALLOW"}, {"verdict": " allow"}],
+)
+def test_padded_or_mixed_case_approval_answer_stays_pending(answer):
+    """The approval poll uses the same exact spelling: a padded or mixed-case
+    answer is not a decision, so the approval stays pending (never released)."""
+    from openbox_core.contracts.results import ApprovalResult
+
+    result = ApprovalResult.from_dict(answer)
+    assert result.verdict is None
+    assert result.is_pending()
 
 
 def test_malformed_200_blocks_the_lifecycle():

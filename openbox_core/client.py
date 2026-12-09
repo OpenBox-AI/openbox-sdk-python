@@ -1162,6 +1162,9 @@ class EvaluationClient:
                 raw={"verdict": Verdict.BLOCK.value, "reason": reason, "malformed_response": True},
             )
         result = EvaluationResult.from_dict(data)
+        # parse_wire_verdict is the one source of truth for the verdict; the
+        # lenient from_dict only fills the other fields.
+        result.verdict = verdict
         if result.verdict.should_stop():
             logger.info(f"Governance blocked: {result.reason} (policy: {result.policy_id})")
         return result
