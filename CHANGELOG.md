@@ -90,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the original span/activity identity preserved.
 
 ### Changed
+- **OpenTelemetry pins widened.** `opentelemetry-api` / `opentelemetry-sdk` now
+  `>=1.45.2,<1.46` and the instrumentation packages `>=0.66b2,<0.67b0`
+  (were `<1.40` / `<0.61b0` since the scaffold, with no stated reason). The
+  old cap forced dependents down to 1.39.1, which carries GHSA-mf5v-w3w3-f6cg
+  and GHSA-xcq7-p3pf-p88h.
 - On evaluate and approval polling, a 401/403 now raises
   `GovernanceAuthRefusedError`: a `GovernanceRefusedError` that is ALSO an
   `OpenBoxAuthError` — and, for a signed request with a signing reason code,
