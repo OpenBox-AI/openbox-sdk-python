@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -329,7 +330,8 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
     def test_custom_httpx_timeout_is_kept_on_the_first_attempt(self, clock):
         """A client configured with httpx.Timeout(connect=5, read=60) — e.g. a
         subclass overriding _sync/_async — keeps read=60 on the first attempt;
-        a retry keeps connect=5 and caps the rest by the budget left."""
+        a retry keeps connect=5 and caps the rest by what is left of the
+        configured evaluate timeout (timeout_seconds=30), not of the read."""
         seen = []
 
         def handler(request):
@@ -353,8 +355,9 @@ class TestTimeoutRetriedThenFailOpenIsLoud:
         first, retry = seen
         assert first == {"connect": 5.0, "read": 60.0, "write": 30.0, "pool": 30.0}
         assert retry["connect"] == 5.0  # the caller's smaller value is kept
-        assert 55.0 < retry["read"] < 60.0  # capped by the 60 s budget left
-        assert retry["write"] == 30.0 and retry["pool"] == 30.0
+        # Capped by the 30 s evaluate budget left, never by the 60 s read.
+        assert 25.0 < retry["read"] < 30.0
+        assert retry["write"] == retry["read"] and retry["pool"] == retry["read"]
 
     async def test_async_custom_httpx_timeout_is_kept_on_the_first_attempt(self):
         seen = []
@@ -754,3 +757,149 @@ async def test_caller_request_id_is_sent_on_every_attempt():
     await make_client(core).aevaluate({"x": 1}, request_id="stable-id")
     assert [r.headers["X-Request-ID"] for r in core.requests] == ["stable-id", "stable-id"]
     assert core.requests[0].headers["Idempotency-Key"] != "stable-id"
+
+
+
+# ── The retry budget is the configured evaluate timeout ──────────────────
+
+
+class _ReadFloorClient(EvaluationClient):
+    """A client whose timeout SHAPE is wider than its evaluate timeout — a
+    60 s read floor, as citadel configures — over ``handler``."""
+
+    def __init__(self, handler, **kwargs):
+        super().__init__("https://core.test", "obx_test_abc", **kwargs)
+        self._handler = handler
+
+    def _shape(self):
+        return httpx.Timeout(self._timeout, connect=self._timeout, read=max(self._timeout, 60.0))
+
+    def _sync(self):
+        if self._sync_client is None:
+            self._sync_client = httpx.Client(
+                timeout=self._shape(), transport=httpx.MockTransport(self._handler)
+            )
+        return self._sync_client
+
+    def _async(self):
+        if self._async_client is None:
+            self._async_client = httpx.AsyncClient(
+                timeout=self._shape(), transport=httpx.MockTransport(self._handler)
+            )
+        return self._async_client
+
+
+class TestBudgetIsTheEvaluateTimeout:
+    def test_a_read_floor_does_not_widen_the_budget(self, monkeypatch):
+        """timeout_seconds=0.5 with a 60 s read floor: a connect timeout that
+        used the 0.5 s is not retried — before, the budget was the 60 s read."""
+
+        class FakeClock:
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        clock = FakeClock()
+        monkeypatch.setattr(client_module, "time", clock)
+        monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.2)
+        seen = []
+
+        def blackholed(request):
+            seen.append(dict(request.extensions["timeout"]))
+            clock.now += request.extensions["timeout"]["connect"]
+            raise httpx.ConnectTimeout("SYN dropped")
+
+        result = _ReadFloorClient(blackholed, timeout_seconds=0.5).evaluate({"x": 1})
+        assert result.fallback_used is True
+        assert len(seen) == 1
+        assert seen[0]["read"] == 60.0  # the first attempt keeps the full shape
+
+    async def test_async_real_clock(self):
+        seen = []
+
+        async def blackholed(request):
+            seen.append(1)
+            await asyncio.sleep(request.extensions["timeout"]["connect"])
+            raise httpx.ConnectTimeout("SYN dropped")
+
+        started = time.monotonic()
+        result = await _ReadFloorClient(blackholed, timeout_seconds=0.5).aevaluate({"x": 1})
+        assert result.fallback_used is True
+        assert len(seen) == 1
+        assert time.monotonic() - started < 0.5 + 0.25
+
+    def test_public_helper_takes_the_budget_separately(self, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr(client_module.time, "sleep", sleeps.append)
+        calls = []
+
+        def send(timeout):
+            calls.append(timeout)
+            raise httpx.ConnectError("refused")
+
+        with pytest.raises(GovernanceAPIError):
+            client_module.send_with_outage_retry(
+                send, httpx.Timeout(5.0, read=60.0), budget_seconds=None
+            )
+        assert len(calls) == client_module._EVALUATE_MAX_ATTEMPTS  # no budget: attempts only
+
+
+# ── A 2xx whose body cannot be decoded is malformed: BLOCK ───────────────
+
+
+def _undecodable(status):
+    """A body that claims gzip but is not (a broken proxy or CDN)."""
+
+    def handler(request):
+        return httpx.Response(
+            status,
+            headers={"Content-Encoding": "gzip"},
+            stream=httpx.ByteStream(b'{"verdict": "allow"} not gzip'),
+        )
+
+    return handler
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+class TestUndecodableBody:
+    def test_2xx_blocks(self, on_api_error, caplog):
+        fallbacks = []
+        client = make_client(
+            _undecodable(200), on_api_error=on_api_error, on_fallback=fallbacks.append
+        )
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = client.evaluate({"x": 1})
+        assert result.verdict is Verdict.BLOCK
+        assert result.fallback_used is False
+        assert fallbacks == []
+        assert any(
+            "contract violation" in r.getMessage() and "undecodable" in r.getMessage()
+            for r in caplog.records
+        )
+
+    async def test_async_2xx_blocks(self, on_api_error):
+        result = await make_client(_undecodable(200), on_api_error=on_api_error).aevaluate(
+            {"x": 1}
+        )
+        assert result.verdict is Verdict.BLOCK
+
+    def test_refusal_status_still_refuses(self, on_api_error):
+        with pytest.raises(GovernanceRefusedError) as exc_info:
+            make_client(_undecodable(402), on_api_error=on_api_error).evaluate({"x": 1})
+        assert exc_info.value.status_code == 402
+
+
+def test_undecodable_5xx_is_still_an_outage():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _undecodable(503)(request)
+
+    result = make_client(handler).evaluate({"x": 1})
+    assert result.fallback_used is True  # fail_open: an outage, retried
+    assert len(calls) == client_module._EVALUATE_MAX_ATTEMPTS

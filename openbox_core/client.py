@@ -262,9 +262,57 @@ def _retry_delay(deadline: float | None, attempt: int) -> float | None:
     return delay
 
 
-def _deadline(timeout: Any) -> float | None:
-    budget = _budget_seconds(timeout)
+# ``budget_seconds`` default: derive the budget from ``timeout`` itself.
+_BUDGET_FROM_TIMEOUT: Any = object()
+
+
+def _deadline(timeout: Any, budget_seconds: Any = _BUDGET_FROM_TIMEOUT) -> float | None:
+    budget = (
+        _budget_seconds(timeout) if budget_seconds is _BUDGET_FROM_TIMEOUT else budget_seconds
+    )
     return None if budget is None else time.monotonic() + budget
+
+
+def _undecodable(response: Any, error: Exception) -> Any:
+    """``response`` with its body replaced by a note, for a body that could
+    not be decoded (say a gzip header over bytes that are not gzip). The
+    status still classifies it: a 2xx becomes a malformed verdict (BLOCK in
+    every mode), a 5xx an outage, a 401/402/403 a refusal. Before, the
+    ``DecodingError`` was read as "unreachable" and failed open."""
+    import httpx
+
+    return httpx.Response(
+        response.status_code,
+        content=f"<undecodable response body: {error}>".encode(),
+        request=response.request,
+    )
+
+
+def _post_and_read(http: Any, url: str, **kwargs: Any) -> Any:
+    """POST and read the body, keeping the status when the body cannot be
+    decoded (see :func:`_undecodable`)."""
+    import httpx
+
+    response = http.send(http.build_request("POST", url, **kwargs), stream=True)
+    try:
+        response.read()
+    except httpx.DecodingError as error:
+        response.close()
+        return _undecodable(response, error)
+    return response
+
+
+async def _apost_and_read(http: Any, url: str, **kwargs: Any) -> Any:
+    """Async :func:`_post_and_read`."""
+    import httpx
+
+    response = await http.send(http.build_request("POST", url, **kwargs), stream=True)
+    try:
+        await response.aread()
+    except httpx.DecodingError as error:
+        await response.aclose()
+        return _undecodable(response, error)
+    return response
 
 
 def status_detail(response: Any) -> str:
@@ -316,20 +364,26 @@ def _give_up(reason: str, attempt: int) -> GovernanceAPIError:
     return GovernanceAPIError(reason)
 
 
-def send_with_outage_retry(send: Callable[[Any], Any], timeout: Any) -> Any:
-    """Run ``send(attempt_timeout)`` and retry outages inside ``timeout``.
+def send_with_outage_retry(
+    send: Callable[[Any], Any], timeout: Any, *, budget_seconds: Any = _BUDGET_FROM_TIMEOUT
+) -> Any:
+    """Run ``send(attempt_timeout)`` and retry outages inside a time budget.
 
     ``timeout`` is the caller's own per-request timeout — seconds, or the
     ``httpx.Timeout`` its client is configured with (pass ``client.timeout``).
     The first attempt gets it unchanged; retries get it capped by the budget
-    left (its largest value). ``send`` performs ONE attempt with the timeout
+    left. The budget is ``budget_seconds`` — the configured evaluate timeout
+    (``None``: attempt limit only) — and defaults to ``timeout`` itself (its
+    largest value for an ``httpx.Timeout``). Pass it whenever the timeout's
+    shape is wider than the evaluate timeout, e.g. a 60 s read floor on a
+    0.5 s evaluate timeout. ``send`` performs ONE attempt with the timeout
     it is given and returns the httpx response; it must re-sign each time
     (nonces are single-use). Returns the first response that is not an outage
     — verdicts, refusals and request errors are the caller's to classify.
     Raises ``GovernanceAPIError`` once the outage outlasts the attempts or the
     budget; the caller then applies ``on_api_error``.
     """
-    deadline = _deadline(timeout)
+    deadline = _deadline(timeout, budget_seconds)
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
             response = send(_attempt_timeout(timeout, deadline, attempt))
@@ -351,10 +405,13 @@ def send_with_outage_retry(send: Callable[[Any], Any], timeout: Any) -> Any:
 
 
 async def asend_with_outage_retry(
-    send: Callable[[Any], Awaitable[Any]], timeout: Any
+    send: Callable[[Any], Awaitable[Any]],
+    timeout: Any,
+    *,
+    budget_seconds: Any = _BUDGET_FROM_TIMEOUT,
 ) -> Any:
     """Async :func:`send_with_outage_retry`."""
-    deadline = _deadline(timeout)
+    deadline = _deadline(timeout, budget_seconds)
     for attempt in range(1, _EVALUATE_MAX_ATTEMPTS + 1):
         try:
             response = await send(_attempt_timeout(timeout, deadline, attempt))
@@ -1080,12 +1137,16 @@ class EvaluationClient:
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
             headers[REQUEST_ID_HEADER] = request_id or idempotency_key
-            return http.post(url, content=body, headers=headers, timeout=attempt_timeout)
+            return _post_and_read(
+                http, url, content=body, headers=headers, timeout=attempt_timeout
+            )
 
         try:
-            # The client's OWN timeout (a subclass may configure its own
-            # httpx.Timeout in _sync/_async), never a flattened number.
-            response = send_with_outage_retry(send, http.timeout)
+            # Each attempt is shaped by the client's OWN timeout (a subclass
+            # may configure its own httpx.Timeout in _sync/_async); retries are
+            # budgeted on the configured evaluate timeout, never on a wider
+            # field of that shape such as a long read floor.
+            response = send_with_outage_retry(send, http.timeout, budget_seconds=self._timeout)
         except GovernanceAPIError as e:
             result = self._network_failure(str(e))
         else:
@@ -1115,10 +1176,14 @@ class EvaluationClient:
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
             headers[REQUEST_ID_HEADER] = request_id or idempotency_key
-            return await http.post(url, content=body, headers=headers, timeout=attempt_timeout)
+            return await _apost_and_read(
+                http, url, content=body, headers=headers, timeout=attempt_timeout
+            )
 
         try:
-            response = await asend_with_outage_retry(send, http.timeout)
+            response = await asend_with_outage_retry(
+                send, http.timeout, budget_seconds=self._timeout
+            )
         except GovernanceAPIError as e:
             result = self._network_failure(str(e))
         else:

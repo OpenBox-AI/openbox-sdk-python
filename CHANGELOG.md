@@ -59,6 +59,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials used to be classified like a network error. Token and bootstrap
   I/O for the first attempt runs before the retry budget starts, so the first
   evaluate request keeps its full timeout.
+- **An undecodable 2xx blocks.** A response whose body cannot be decoded (say
+  a gzip `Content-Encoding` over bytes that are not gzip, from a broken proxy)
+  used to raise `DecodingError`, which was read as "unreachable" and failed
+  open. Its status now classifies it: a 2xx is a malformed verdict (BLOCK in
+  every mode, logged at ERROR), a 401/402/403 a refusal, a 5xx an outage.
+- **The retry budget is the configured evaluate timeout.** `EvaluationClient`
+  budgets outage retries on `timeout_seconds`, not on the largest field of its
+  `httpx.Timeout`. A subclass with a 60 s read floor and `timeout_seconds=0.5`
+  used to get a 60 s budget (3 attempts after a 0.5 s connect timeout); it
+  now gets 0.5 s. The first attempt still gets the full timeout shape. The
+  helpers take `budget_seconds=` for the same purpose.
 - **`timeout=None` works with the retry helpers.** `send_with_outage_retry(send,
   None)` (httpx's "no timeout") no longer crashes; with no budget, only the
   attempt limit bounds the retries.
