@@ -33,13 +33,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`OpenBox governance unavailable — action allowed without policy evaluation
   (fail_open): <status or error class>: <Core message>`) and calls the
   `on_fallback` callback (`OpenBoxConfig.on_fallback` /
-  `EvaluationClient(on_fallback=...)`) with the fallback result. A callback
-  that raises is logged and never changes the outcome.
+  `EvaluationClient(on_fallback=...)`) with the fallback result. The callback
+  may be `async`: `aevaluate` awaits it, `evaluate` schedules it on the running
+  event loop or runs it to completion when there is none. A callback that
+  raises `Exception` is logged and never changes the outcome.
+- **A malformed 200 blocks (PROD-293).** A 2xx evaluate response that is not a
+  JSON object, or carries no `verdict` (`action` for v1.0) in the known
+  vocabulary, is a contract violation: it is logged at ERROR and returns a
+  BLOCK under every `on_api_error`, without calling `on_fallback`. It used to
+  read as a silent ALLOW (a missing or unknown verdict defaulted to ALLOW),
+  even under `fail_closed`. `EvaluationResult.from_dict` itself stays lenient;
+  the strict check is the new `openbox_core.contracts.results.parse_wire_verdict`.
+  An approval poll answer with no decision is still pending, as before.
+- **`timeout=None` works with the retry helpers.** `send_with_outage_retry(send,
+  None)` (httpx's "no timeout") no longer crashes; with no budget, only the
+  attempt limit bounds the retries.
+- **Retries are metered once.** Every evaluate attempt sends `X-Request-ID`, the
+  key Core dedupes evaluation metering on: by default one value per call,
+  shared by its retries; `evaluate(payload, request_id=...)` /
+  `aevaluate(..., request_id=...)` lets a framework SDK pass a stable one for
+  re-sends of the same event.
 - New public helpers for framework SDKs that keep their own HTTP path:
   `openbox_core.errors.classify_refusal` / `error_body_message` and
   `openbox_core.client.send_with_outage_retry` / `asend_with_outage_retry` /
-  `status_detail` / `IDEMPOTENCY_HEADER` / `FAIL_OPEN_LOG_MESSAGE`, so every
-  SDK classifies refusals and retries outages the same way.
+  `status_detail` / `IDEMPOTENCY_HEADER` / `REQUEST_ID_HEADER` /
+  `FAIL_OPEN_LOG_MESSAGE`, so every SDK classifies refusals and retries
+  outages the same way.
 - Capture streamed text response bodies for sync/async `httpx` and `httpx2`
   requests without consuming the stream ahead of the caller. Emit completed
   telemetry once on EOF, close, or read failure, with bounded body capture and
@@ -47,10 +66,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - On evaluate and approval polling, a 401/403 now raises
-  `GovernanceRefusedError` instead of `OpenBoxAuthError`/`OpenBoxSigningError`.
-  The typed auth error is chained as `__cause__`, so its `reason_code` stays
-  reachable. `validate_api_key`, handoffs and transition preflight still raise
-  the typed auth errors.
+  `GovernanceAuthRefusedError`: a `GovernanceRefusedError` that is ALSO an
+  `OpenBoxAuthError` — and, for a signed request with a signing reason code,
+  `GovernanceSigningRefusedError`, also an `OpenBoxSigningError` carrying
+  `reason_code`. Code written against 1.4.0 that catches the old classes keeps
+  blocking (published framework SDKs float on this package; LangGraph 1.2.0's
+  catch-all would otherwise fail open). The typed auth error is also chained
+  as `__cause__`. A 402 or a `refusal: true` body raises plain
+  `GovernanceRefusedError`. `validate_api_key`, handoffs and transition
+  preflight still raise the typed auth errors.
+- A 1xx/3xx evaluate response follows `on_api_error` as a request error; only
+  a 2xx is parsed as a verdict.
 - A non-httpx exception raised while sending an evaluation (not a timeout,
   network error or 5xx) now propagates instead of becoming a fail-open ALLOW.
 

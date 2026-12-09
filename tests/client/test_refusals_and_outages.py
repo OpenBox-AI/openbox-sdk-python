@@ -9,6 +9,7 @@ on_api_error). Uses httpx.MockTransport — requests never leave the process.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -30,9 +31,13 @@ from openbox_core.contracts.otel_spans import HookType
 from openbox_core.contracts.results import Verdict
 from openbox_core.errors import (
     GovernanceAPIError,
+    GovernanceAuthRefusedError,
     GovernanceBlockedError,
     GovernanceRefusedError,
+    GovernanceSigningRefusedError,
+    OpenBoxAuthError,
     OpenBoxConfigError,
+    OpenBoxSigningError,
     classify_refusal,
 )
 from openbox_core.hooks.preflight import HookRuntime
@@ -497,3 +502,207 @@ def test_normal_verdict_unchanged(verdict, caplog):
     assert result.fallback_used is False
     assert len(core.requests) == 1
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# ── Backward compatibility: a 401/403 is still the 1.4.0 auth error ──────
+# Published framework SDKs float on this package and catch OpenBoxAuthError /
+# OpenBoxConfigError on 401/403 (LangGraph 1.2.0's catch-all fails OPEN on any
+# other exception). The refusal must stay catchable as the old classes.
+
+
+@pytest.mark.parametrize("status", [401, 403])
+class TestAuthRefusalIsStillTheOldAuthError:
+    def test_evaluate(self, status):
+        body = {"code": status, "message": "no", "refusal": True, "refusal_reason": "AUTH_REJECTED"}
+        with pytest.raises(OpenBoxAuthError) as exc_info:
+            make_client(Recorder((status, body))).evaluate({"x": 1})
+        err = exc_info.value
+        assert isinstance(err, OpenBoxConfigError)
+        assert isinstance(err, GovernanceRefusedError)
+        assert isinstance(err, GovernanceAuthRefusedError)
+        assert err.refusal_reason == "AUTH_REJECTED"
+        assert err.status_code == status
+        assert err.verdict is Verdict.BLOCK
+
+    async def test_approval_poll(self, status):
+        with pytest.raises(OpenBoxAuthError) as exc_info:
+            await make_client(Recorder((status, None))).apoll_approval("wf", "run", "act")
+        assert isinstance(exc_info.value, GovernanceRefusedError)
+
+    def test_survives_the_adapter_round_trip(self, status):
+        """Runtime → to_result → adapter _raise_stop → from_result keeps the class."""
+        runtime = _runtime(make_client(Recorder((status, None))), ContextStore())
+        event = workflow_started(workflow_id="wf", run_id="run", workflow_type="Agent")
+        with pytest.raises(OpenBoxAuthError) as exc_info:
+            runtime.evaluate_lifecycle(event)
+        assert isinstance(exc_info.value, GovernanceRefusedError)
+
+    def test_signing_reason_code_survives_the_round_trip(self, status):
+        refusal = classify_refusal(status, None, signing_reason_code="proof_replayed")
+        again = GovernanceRefusedError.from_result(refusal.to_result())
+        for err in (refusal, again):
+            assert isinstance(err, GovernanceSigningRefusedError)
+            assert isinstance(err, OpenBoxSigningError)
+            assert err.reason_code == "proof_replayed"
+
+
+@pytest.mark.parametrize("status", [402, 503])
+def test_other_refusals_are_not_auth_errors(status):
+    body = {"code": status, "message": "no", "refusal": True}
+    with pytest.raises(GovernanceRefusedError) as exc_info:
+        make_client(Recorder((status, body))).evaluate({"x": 1})
+    assert not isinstance(exc_info.value, OpenBoxConfigError)
+
+
+# ── timeout=None: httpx's "no timeout"; only the attempt limit bounds retries ─
+
+
+class TestNoTimeout:
+    def test_verdict_reaches_the_caller(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions.get("timeout"))
+            return httpx.Response(200, json={"verdict": "block", "reason": "policy"})
+
+        result = make_client(handler, timeout=None).evaluate({"x": 1})
+        assert result.verdict is Verdict.BLOCK  # not a fail-open fallback
+        assert seen == [{"connect": None, "read": None, "write": None, "pool": None}]
+
+    async def test_outage_retried_up_to_the_attempt_limit(self):
+        core = Recorder(httpx.ConnectError("down"))
+        result = await make_client(core, timeout=None).aevaluate({"x": 1})
+        assert len(core.requests) == client_module._EVALUATE_MAX_ATTEMPTS
+        assert result.fallback_used is True
+
+    def test_public_helper_accepts_none(self):
+        sent = []
+        response = httpx.Response(200)
+        assert client_module.send_with_outage_retry(
+            lambda timeout: sent.append(timeout) or response, None
+        ) is response
+        assert sent == [None]
+
+
+# ── A malformed 2xx is a contract violation: BLOCK in every mode ─────────
+
+
+MALFORMED_200 = [
+    pytest.param({}, id="empty-object"),
+    pytest.param({"status": "ok"}, id="no-verdict"),
+    pytest.param({"verdict": None}, id="null-verdict"),
+    pytest.param({"verdict": "deny"}, id="unknown-verdict"),
+    pytest.param({"verdict": "BLOCKED"}, id="unknown-uppercase"),
+    pytest.param({"verdict": 3}, id="numeric-verdict"),
+    pytest.param({"action": "monitor"}, id="unknown-action"),
+    pytest.param([{"verdict": "allow"}], id="not-an-object"),
+    pytest.param(b"<html>ok</html>", id="not-json"),
+]
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize("body", MALFORMED_200)
+class TestMalformed200Blocks:
+    def test_evaluate(self, body, on_api_error, caplog):
+        core, fallbacks = Recorder((200, body)), []
+        client = make_client(core, on_api_error=on_api_error, on_fallback=fallbacks.append)
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = client.evaluate({"x": 1})
+        assert result.verdict is Verdict.BLOCK
+        assert result.fallback_used is False
+        assert result.raw["verdict"] == "block"  # a raw-rebuilding caller still blocks
+        assert fallbacks == []  # a contract violation is not a fail-open
+        assert len(core.requests) == 1
+        assert any("contract violation" in r.getMessage() for r in caplog.records
+                   if r.levelno == logging.ERROR)
+
+    async def test_aevaluate(self, body, on_api_error):
+        result = await make_client(Recorder((200, body)), on_api_error=on_api_error).aevaluate(
+            {"x": 1}
+        )
+        assert result.verdict is Verdict.BLOCK
+
+
+@pytest.mark.parametrize(
+    ("body", "verdict"),
+    [
+        ({"action": "continue"}, Verdict.ALLOW),
+        ({"action": "stop"}, Verdict.HALT),
+        ({"verdict": "require-approval"}, Verdict.REQUIRE_APPROVAL),
+        ({"verdict": "Request_Approval"}, Verdict.REQUIRE_APPROVAL),
+    ],
+)
+def test_v1_aliases_are_still_verdicts(body, verdict):
+    assert make_client(Recorder((200, body))).evaluate({"x": 1}).verdict is verdict
+
+
+def test_malformed_200_blocks_the_lifecycle():
+    runtime = _runtime(make_client(Recorder((200, {"verdict": "deny"}))), ContextStore())
+    event = workflow_started(workflow_id="wf", run_id="run", workflow_type="Agent")
+    with pytest.raises(GovernanceBlockedError):
+        runtime.evaluate_lifecycle(event)
+
+
+# ── An async on_fallback runs ─────────────────────────────────────────────
+
+
+class TestAsyncOnFallback:
+    async def test_aevaluate_awaits_it(self):
+        seen = []
+
+        async def report(result):
+            seen.append(result.reason)
+
+        result = await make_client(Recorder(httpx.ConnectError("down")), on_fallback=report).aevaluate(
+            {"x": 1}
+        )
+        assert seen == [result.reason]
+
+    def test_evaluate_without_a_loop_runs_it_to_completion(self):
+        seen = []
+
+        async def report(result):
+            await asyncio.sleep(0)
+            seen.append(result.fallback_used)
+
+        make_client(Recorder(httpx.ConnectError("down")), on_fallback=report).evaluate({"x": 1})
+        assert seen == [True]
+
+    async def test_evaluate_inside_a_loop_schedules_it(self):
+        seen = []
+
+        async def report(result):
+            seen.append(result.fallback_used)
+
+        make_client(Recorder(httpx.ConnectError("down")), on_fallback=report).evaluate({"x": 1})
+        await asyncio.sleep(0.01)
+        assert seen == [True]
+
+    async def test_a_failing_async_callback_never_changes_the_outcome(self, caplog):
+        async def boom(_result):
+            raise RuntimeError("observer down")
+
+        with caplog.at_level(logging.ERROR, logger="openbox_core.client"):
+            result = await make_client(
+                Recorder(httpx.ConnectError("down")), on_fallback=boom
+            ).aevaluate({"x": 1})
+        assert result.fallback_used is True
+        assert any("on_fallback callback raised" in r.getMessage() for r in caplog.records)
+
+
+# ── X-Request-ID: Core meters one evaluation per id ───────────────────────
+
+
+def test_retries_share_one_request_id_by_default():
+    core = Recorder(httpx.ConnectError("down"), (200, {"verdict": "allow"}))
+    make_client(core).evaluate({"x": 1})
+    first, second = core.requests
+    assert first.headers["X-Request-ID"] == second.headers["X-Request-ID"]
+    assert first.headers["X-Request-ID"] == first.headers["Idempotency-Key"]
+
+
+async def test_caller_request_id_is_sent_on_every_attempt():
+    core = Recorder((503, None), (200, {"verdict": "allow"}))
+    await make_client(core).aevaluate({"x": 1}, request_id="stable-id")
+    assert [r.headers["X-Request-ID"] for r in core.requests] == ["stable-id", "stable-id"]
+    assert core.requests[0].headers["Idempotency-Key"] != "stable-id"

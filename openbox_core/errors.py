@@ -12,7 +12,9 @@ Hierarchy:
     │   ├── OpenBoxNetworkError
     │   └── OpenBoxInsecureURLError
     ├── GovernanceBlockedError      # hook/activity verdict BLOCK
-    │   └── GovernanceRefusedError  # Core refused to evaluate (401/402/403, refusal: true)
+    │   └── GovernanceRefusedError  # Core refused to evaluate (402, refusal: true)
+    │       └── GovernanceAuthRefusedError     # 401/403 — ALSO an OpenBoxAuthError
+    │           └── GovernanceSigningRefusedError  # ALSO an OpenBoxSigningError
     ├── GovernanceHaltError         # verdict HALT (framework-level termination)
     ├── GovernanceAPIError          # governance API failure (fail_closed)
     ├── GuardrailsValidationError   # guardrails validation_passed=False
@@ -39,6 +41,8 @@ __all__ = [
     "map_signing_error",
     "GovernanceBlockedError",
     "GovernanceRefusedError",
+    "GovernanceAuthRefusedError",
+    "GovernanceSigningRefusedError",
     "classify_refusal",
     "error_body_message",
     "GovernanceHaltError",
@@ -298,21 +302,67 @@ class GovernanceRefusedError(GovernanceBlockedError):
                 "refusal_reason": self.refusal_reason,
                 "status_code": self.status_code,
                 "upgrade_url": self.upgrade_url,
+                "reason_code": getattr(self, "reason_code", None),
             },
         )
 
     @classmethod
     def from_result(cls, result: Any) -> GovernanceRefusedError | None:
-        """Inverse of :meth:`to_result`; None when ``result`` is not a refusal."""
+        """Inverse of :meth:`to_result`; None when ``result`` is not a refusal.
+        A 401/403 comes back as the auth refusal class, as it was raised."""
         raw = getattr(result, "raw", None) or {}
         if raw.get("refusal") is not True:
             return None
-        return cls(
+        return _new_refusal(
             result.reason or "OpenBox Core refused the request",
             status_code=raw.get("status_code"),
             refusal_reason=raw.get("refusal_reason"),
             upgrade_url=raw.get("upgrade_url"),
+            signing_reason_code=raw.get("reason_code"),
         )
+
+
+class GovernanceAuthRefusedError(GovernanceRefusedError, OpenBoxAuthError):
+    """A 401/403 refusal. It is ALSO an :class:`OpenBoxAuthError`.
+
+    Up to 1.4.0 a 401/403 on evaluate/approval raised ``OpenBoxAuthError``,
+    and published framework SDKs (LangGraph 1.2.0, Temporal 2.0.0, citadel)
+    float on this package and catch it — LangGraph's catch-all fails OPEN on
+    anything else. Raising a class that is both keeps every one of them
+    blocking, while this package's own paths still see a refusal.
+    """
+
+
+class GovernanceSigningRefusedError(GovernanceAuthRefusedError, OpenBoxSigningError):
+    """A 401/403 refusal of a signed request that carried a signing reason
+    code. It is ALSO an :class:`OpenBoxSigningError` with ``reason_code``, as
+    up to 1.4.0."""
+
+    def __init__(self, message: str, *, reason_code: str | None = None, **kwargs: Any):
+        super().__init__(message, **kwargs)
+        self.reason_code = reason_code
+
+
+def _new_refusal(
+    message: str,
+    *,
+    status_code: int | None,
+    refusal_reason: str | None,
+    upgrade_url: str | None,
+    signing_reason_code: str | None = None,
+) -> GovernanceRefusedError:
+    """The refusal class for ``status_code``: a 401/403 stays catchable as the
+    auth (or signing) error it was before refusals existed."""
+    fields: dict[str, Any] = {
+        "status_code": status_code,
+        "refusal_reason": refusal_reason,
+        "upgrade_url": upgrade_url,
+    }
+    if status_code not in (401, 403):
+        return GovernanceRefusedError(message, **fields)
+    if signing_reason_code:
+        return GovernanceSigningRefusedError(message, reason_code=signing_reason_code, **fields)
+    return GovernanceAuthRefusedError(message, **fields)
 
 
 # Statuses Core uses for a deliberate refusal on the governance routes.
@@ -343,7 +393,11 @@ def error_body_message(body: bytes | str | None) -> str | None:
 
 
 def classify_refusal(
-    status_code: int, body: bytes | str | None, *, detail: str | None = None
+    status_code: int,
+    body: bytes | str | None,
+    *,
+    detail: str | None = None,
+    signing_reason_code: str | None = None,
 ) -> GovernanceRefusedError | None:
     """Return the refusal error for a Core response, or None when it is not one.
 
@@ -352,7 +406,11 @@ def classify_refusal(
     A missing or non-JSON body still classifies by status. Never reads the
     ``reason`` field: it means different things in different bodies.
 
-    ``detail`` is appended to the message (e.g. the SDK's own auth guidance).
+    A 401/403 is a :class:`GovernanceAuthRefusedError` (also an
+    ``OpenBoxAuthError``); with ``signing_reason_code`` — the machine code of
+    a rejected SIGNED request — a :class:`GovernanceSigningRefusedError` (also
+    an ``OpenBoxSigningError``). ``detail`` is appended to the message (e.g.
+    the SDK's own auth guidance).
     """
     data = _error_body(body)
     flag = data.get("refusal")
@@ -370,11 +428,12 @@ def classify_refusal(
         message += f" — {detail}"
     if upgrade_url:
         message += f" Upgrade: {upgrade_url}"
-    return GovernanceRefusedError(
+    return _new_refusal(
         message,
         status_code=status_code,
         refusal_reason=refusal_reason,
         upgrade_url=upgrade_url,
+        signing_reason_code=signing_reason_code,
     )
 
 

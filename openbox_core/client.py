@@ -24,13 +24,21 @@ Transport rules:
   evaluate/approval always raises ``GovernanceRefusedError`` (a
   ``GovernanceBlockedError``) carrying Core's ``message``, ``refusal_reason``
   and status. It is never retried and ``on_api_error`` never applies — the
-  same request gets the same answer until a key, plan or licence changes.
+  same request gets the same answer until a key, plan or licence changes. A
+  401/403 raises ``GovernanceAuthRefusedError``, which is ALSO the
+  ``OpenBoxAuthError`` (``OpenBoxSigningError`` with a signing reason code)
+  that 1.4.0 raised, so code catching the old classes still blocks.
+- A MALFORMED 2xx (not a JSON object, or no verdict in the known vocabulary)
+  is a contract violation: it is logged at ERROR and returns a BLOCK under
+  every ``on_api_error`` — never the loose ALLOW default, never a fail-open.
 - An OUTAGE (timeout, network error, 5xx) on evaluate is retried with backoff
   inside the client's ``timeout_seconds``: the first attempt gets the whole
   timeout, retries only use what is left, so the worst-case latency never
   grows and a slow-but-healthy Core is never cut short. Each attempt is
   re-signed (nonces are single-use) and carries one ``Idempotency-Key`` so Core
-  answers a retry of an already-applied event with the original verdict.
+  answers a retry of an already-applied event with the original verdict, and
+  one ``X-Request-ID`` so Core meters it once. Token, bootstrap and signing
+  work for the first attempt happens before the budget starts.
 - Other 4xx (400/404/409/413/422) are request errors: not retried.
 - After that, ``on_api_error`` applies — contract violations raise before any
   send (see gate.py) and are never converted to fail-open ALLOWs:
@@ -46,6 +54,7 @@ Transport rules:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
 import time
@@ -55,13 +64,14 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-from .contracts.results import ApprovalResult, EvaluationResult
+from .contracts.results import ApprovalResult, EvaluationResult, Verdict, parse_wire_verdict
 from .errors import (
     GovernanceAPIError,
     OpenBoxAuthError,
     OpenBoxConfigError,
     OpenBoxError,
     OpenBoxNetworkError,
+    OpenBoxSigningError,
     classify_refusal,
     error_body_message,
     map_signing_error,
@@ -103,6 +113,7 @@ __all__ = [
     "EvaluationClient",
     "FAIL_OPEN_LOG_MESSAGE",
     "IDEMPOTENCY_HEADER",
+    "REQUEST_ID_HEADER",
     "asend_with_outage_retry",
     "check_expiration",
     "send_with_outage_retry",
@@ -126,6 +137,9 @@ FAIL_OPEN_LOG_MESSAGE = (
 _EVALUATE_MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = 0.2  # doubles per retry
 IDEMPOTENCY_HEADER = "Idempotency-Key"
+# Core dedupes evaluation METERING on this header (governance.go billing
+# pre-flight). Same value across one call's retries ⇒ billed once.
+REQUEST_ID_HEADER = "X-Request-ID"
 
 # v1 (OpenBox DID / inferred legacy_unsigned) routes — byte-compatible, unchanged.
 EVALUATE_PATH = "/api/v1/governance/evaluate"
@@ -191,7 +205,11 @@ def _extract_reason_code(body: bytes | None) -> str | None:
 
 def _budget_seconds(timeout: Any) -> float | None:
     """The retry budget: the caller's own timeout — for an ``httpx.Timeout``,
-    its largest set value (e.g. a long read). None when nothing is set."""
+    its largest set value (e.g. a long read). None when nothing is set
+    (``timeout=None`` is httpx's "no timeout"): then only the attempt limit
+    bounds the retries."""
+    if timeout is None:
+        return None
     if isinstance(timeout, int | float):
         return float(timeout)
     limits = [
@@ -363,7 +381,7 @@ class EvaluationClient:
         sdk_language: str = DEFAULT_SDK_LANGUAGE,
         transport: Any = None,
         async_transport: Any = None,
-        on_fallback: Callable[[EvaluationResult], None] | None = None,
+        on_fallback: Callable[[EvaluationResult], None | Awaitable[None]] | None = None,
     ):
         """Args:
         api_url: Core base URL (no trailing slash needed).
@@ -391,8 +409,11 @@ class EvaluationClient:
         transport/async_transport: Optional httpx transports (tests inject
             ``httpx.MockTransport`` here; production leaves them None).
         on_fallback: Called with the fallback ``EvaluationResult`` every time
-            fail_open lets an action run without a policy decision. A failing
-            callback is logged, never allowed to change the outcome.
+            fail_open lets an action run without a policy decision. May be
+            ``async``: ``aevaluate`` awaits it; ``evaluate`` schedules it on
+            the running event loop, or runs it to completion when there is
+            none. A callback that raises ``Exception`` is logged, never
+            allowed to change the outcome.
         """
         if on_api_error not in ("fail_open", "fail_closed"):
             raise ValueError(
@@ -435,6 +456,7 @@ class EvaluationClient:
         self._transport = transport
         self._async_transport = async_transport
         self._on_fallback = on_fallback
+        self._fallback_tasks: set[asyncio.Task[Any]] = set()  # strong refs until done
         self._sync_client: Any = None
         self._async_client: Any = None
 
@@ -1007,13 +1029,20 @@ class EvaluationClient:
 
     # ── Evaluate ──────────────────────────────────────────────────────────
 
-    def evaluate(self, payload: dict) -> EvaluationResult:
+    def evaluate(self, payload: dict, *, request_id: str | None = None) -> EvaluationResult:
         """POST a governance event; parse the verdict.
 
         A refusal (401/402/403 or ``refusal: true``) raises
         ``GovernanceRefusedError`` regardless of ``on_api_error``. An outage
         is retried within the timeout budget, then follows ``on_api_error``:
-        fail_open returns a ``fallback_used=True`` ALLOW (logged at ERROR)."""
+        fail_open returns a ``fallback_used=True`` ALLOW (logged at ERROR).
+        A malformed 2xx returns a BLOCK (logged at ERROR) in every mode.
+
+        ``request_id`` is sent as ``X-Request-ID``, the key Core meters the
+        evaluation under; it defaults to one value per call (shared by its
+        retries). Pass a stable one to have re-sends of the same event —
+        across calls — billed once.
+        """
         idempotency_key = uuid.uuid4().hex
         # Identity/token I/O happens on this first prepare, outside the budget.
         first: tuple[str, dict, bytes] | None = self._prepared(
@@ -1030,6 +1059,7 @@ class EvaluationClient:
             )
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
+            headers[REQUEST_ID_HEADER] = request_id or idempotency_key
             return http.post(url, content=body, headers=headers, timeout=attempt_timeout)
 
         try:
@@ -1037,10 +1067,15 @@ class EvaluationClient:
             # httpx.Timeout in _sync/_async), never a flattened number.
             response = send_with_outage_retry(send, http.timeout)
         except GovernanceAPIError as e:
-            return self._network_failure(str(e))
-        return self._evaluate_outcome(response)
+            result = self._network_failure(str(e))
+        else:
+            result = self._evaluate_outcome(response)
+        self._report_fallback(result)
+        return result
 
-    async def aevaluate(self, payload: dict) -> EvaluationResult:
+    async def aevaluate(
+        self, payload: dict, *, request_id: str | None = None
+    ) -> EvaluationResult:
         """Async :meth:`evaluate`."""
         idempotency_key = uuid.uuid4().hex
         first: tuple[str, dict, bytes] | None = await self._aprepared(
@@ -1056,20 +1091,27 @@ class EvaluationClient:
             )
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
+            headers[REQUEST_ID_HEADER] = request_id or idempotency_key
             return await http.post(url, content=body, headers=headers, timeout=attempt_timeout)
 
         try:
             response = await asend_with_outage_retry(send, http.timeout)
         except GovernanceAPIError as e:
-            return self._network_failure(str(e))
-        return self._evaluate_outcome(response)
+            result = self._network_failure(str(e))
+        else:
+            result = self._evaluate_outcome(response)
+        outcome = self._call_on_fallback(result)
+        if outcome is not None:
+            await self._await_on_fallback(outcome)
+        return result
 
     def _evaluate_outcome(self, response: Any) -> EvaluationResult:
-        """Refusal → raise; verdict → parse; request error → on_api_error."""
+        """Refusal → raise; 2xx → strict parse; other → on_api_error."""
         self._raise_if_refused(response)
-        if response.status_code < 400:
+        if 200 <= response.status_code < 300:
             return self._parse_evaluate_response(response)
-        # 400/404/409/413/422: the same request fails the same way — not retried.
+        # 400/404/409/413/422 (and any 1xx/3xx): the same request fails the
+        # same way — not retried.
         return self._network_failure(
             f"Governance API rejected the request: {status_detail(response)}"
         )
@@ -1077,8 +1119,25 @@ class EvaluationClient:
     def _parse_evaluate_response(self, response: Any) -> EvaluationResult:
         try:
             data = response.json()
-        except Exception as e:
-            return self._network_failure(f"Governance API returned unparseable body: {e}")
+        except Exception:
+            data = None
+        verdict = parse_wire_verdict(data)
+        if verdict is None:
+            # A 2xx without a usable verdict is a contract violation, not an
+            # outage: the loose parser would read it as ALLOW, and fail_open
+            # would let schema drift switch governance off. Block, loudly.
+            reason = (
+                "Governance API returned a malformed response (no valid verdict): "
+                f"HTTP {response.status_code} {response.text[:200]!r}"
+            )
+            logger.error("OpenBox governance contract violation — action blocked: %s", reason)
+            # raw names the verdict: callers that rebuild a result from raw
+            # (raw.setdefault("verdict", ...)) must never see the bad value.
+            return EvaluationResult(
+                verdict=Verdict.BLOCK,
+                reason=reason,
+                raw={"verdict": Verdict.BLOCK.value, "reason": reason, "malformed_response": True},
+            )
         result = EvaluationResult.from_dict(data)
         if result.verdict.should_stop():
             logger.info(f"Governance blocked: {result.reason} (policy: {result.policy_id})")
@@ -1088,8 +1147,9 @@ class EvaluationClient:
         """Raise ``GovernanceRefusedError`` when Core refused the request.
 
         Ignores ``on_api_error`` by design: a refusal is a decision, not an
-        outage. A 401/403 chains the SDK's typed auth error as ``__cause__``
-        (its signing ``reason_code`` stays reachable) and appends its guidance.
+        outage. A 401/403 raises ``GovernanceAuthRefusedError`` — also the
+        ``OpenBoxAuthError``/``OpenBoxSigningError`` 1.4.0 raised — chains
+        the SDK's typed auth error as ``__cause__`` and appends its guidance.
         """
         status = response.status_code
         cause = None
@@ -1099,7 +1159,12 @@ class EvaluationClient:
                 signed=self._identity is not None or self._workload_document is not None,
             )
         refusal = classify_refusal(
-            status, response.content, detail=str(cause) if cause is not None else None
+            status,
+            response.content,
+            detail=str(cause) if cause is not None else None,
+            signing_reason_code=(
+                cause.reason_code if isinstance(cause, OpenBoxSigningError) else None
+            ),
         )
         if refusal is None:
             return
@@ -1114,13 +1179,43 @@ class EvaluationClient:
             )
             raise GovernanceAPIError(reason)
         logger.error(FAIL_OPEN_LOG_MESSAGE, reason)
-        result = EvaluationResult.fallback_allow(reason)
-        if self._on_fallback is not None:
-            try:
-                self._on_fallback(result)
-            except Exception:
-                logger.exception("OpenBox on_fallback callback raised; ignoring it")
-        return result
+        return EvaluationResult.fallback_allow(reason)
+
+    def _call_on_fallback(self, result: EvaluationResult) -> Awaitable[Any] | None:
+        """Call ``on_fallback`` for a fail-open result. Returns the awaitable an
+        async callback produced (the caller awaits or schedules it), else None.
+        A callback that raises ``Exception`` is logged and ignored."""
+        if not result.fallback_used or self._on_fallback is None:
+            return None
+        try:
+            outcome = self._on_fallback(result)
+        except Exception:
+            logger.exception("OpenBox on_fallback callback raised; ignoring it")
+            return None
+        return outcome if inspect.isawaitable(outcome) else None
+
+    @staticmethod
+    async def _await_on_fallback(outcome: Awaitable[Any]) -> None:
+        try:
+            await outcome
+        except Exception:
+            logger.exception("OpenBox on_fallback callback raised; ignoring it")
+
+    def _report_fallback(self, result: EvaluationResult) -> None:
+        """Sync-path ``on_fallback``: an async callback is scheduled on the
+        running event loop (kept referenced until done), or run to completion
+        when this thread has none."""
+        outcome = self._call_on_fallback(result)
+        if outcome is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self._await_on_fallback(outcome))
+            return
+        task = loop.create_task(self._await_on_fallback(outcome))
+        self._fallback_tasks.add(task)
+        task.add_done_callback(self._fallback_tasks.discard)
 
     # ── Approval polling ──────────────────────────────────────────────────
 

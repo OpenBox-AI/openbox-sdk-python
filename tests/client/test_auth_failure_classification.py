@@ -3,8 +3,10 @@ on_api_error (proposal §13.6). A revoked/invalid credential must never
 produce a fallback ALLOW or be laundered into "still pending".
 
 On the governed routes (evaluate/approval) a 401/403 is a Core REFUSAL: it
-raises ``GovernanceRefusedError`` whose ``__cause__`` is the typed auth error,
-so the signing ``reason_code`` stays reachable.
+raises ``GovernanceAuthRefusedError`` — a ``GovernanceRefusedError`` that is
+ALSO the ``OpenBoxAuthError`` (``OpenBoxSigningError`` + ``reason_code`` for a
+signed request) 1.4.0 raised, so published SDKs catching the old classes still
+block. ``__cause__`` is the typed auth error.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ class TestEvaluateNeverFallsOpenOnAuthFailure:
         with pytest.raises(GovernanceRefusedError) as exc_info:
             _client(handler, on_api_error=on_api_error).evaluate({"x": 1})
         assert exc_info.value.status_code == status
+        assert isinstance(exc_info.value, OpenBoxAuthError)  # 1.4.0 class still catches it
         assert isinstance(exc_info.value.__cause__, OpenBoxAuthError)
 
     def test_signed_request_raises_with_reason_code(self, status, on_api_error):
@@ -58,6 +61,9 @@ class TestEvaluateNeverFallsOpenOnAuthFailure:
         cause = exc_info.value.__cause__
         assert isinstance(cause, OpenBoxSigningError)
         assert cause.reason_code == "assertion_signature_invalid"
+        # 1.4.0 raised OpenBoxSigningError itself: the refusal still is one.
+        assert isinstance(exc_info.value, OpenBoxSigningError)
+        assert exc_info.value.reason_code == "assertion_signature_invalid"
 
     async def test_async_raises(self, status, on_api_error):
         def handler(request):
@@ -111,6 +117,8 @@ class TestApprovalNeverLaundersAuthFailureIntoPending:
         with pytest.raises(GovernanceRefusedError, match="proof_replayed") as exc_info:
             _client(handler, identity=identity).poll_approval("wf", "run", "act")
         assert isinstance(exc_info.value.__cause__, OpenBoxSigningError)
+        assert isinstance(exc_info.value, OpenBoxSigningError)
+        assert exc_info.value.reason_code == "proof_replayed"
 
     async def test_async_raises(self, status):
         def handler(request):

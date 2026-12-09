@@ -23,6 +23,7 @@ __all__ = [
     "Patch",
     "PatchDirective",
     "handle_patch",
+    "parse_wire_verdict",
 ]
 
 
@@ -374,6 +375,21 @@ class ApprovalResult:
         if self.verdict is None:
             return True
         return self.verdict in (Verdict.REQUIRE_APPROVAL, Verdict.CONSTRAIN)
+
+
+def parse_wire_verdict(data: Any) -> Verdict | None:
+    """The verdict of a successful (2xx) Core evaluate body, or None when the
+    body is malformed: not a JSON object, or no ``verdict`` (``action`` for
+    v1.0) in the known vocabulary.
+
+    Strict on purpose. ``EvaluationResult.from_dict`` stays loose (a missing
+    or unknown verdict reads as ALLOW) for callers holding their own dicts;
+    on the wire that default would turn schema drift into a silent ALLOW, so
+    a malformed 200 is a contract violation the caller must block.
+    """
+    if not isinstance(data, dict):
+        return None
+    return ApprovalResult._parse_decision(data.get("verdict") or data.get("action"))
 
 
 def handle_patch(
