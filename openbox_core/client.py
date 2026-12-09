@@ -49,6 +49,10 @@ Transport rules:
       halt/block behavior).
 - validate/handoff/transition-preflight still raise the typed auth errors
   on 401/403 — they are setup calls, not governed actions.
+- A failure to obtain or attach CREDENTIALS (signing key, workload bootstrap
+  or token exchange, a timeout while acquiring one) raises in every mode —
+  it is never an outage and never a fail-open. Token and bootstrap I/O for
+  the first attempt runs before the retry budget starts.
 """
 
 from __future__ import annotations
@@ -292,6 +296,18 @@ def _outage_reason(response: Any) -> str | None:
     if status < 500 or classify_refusal(status, response.content) is not None:
         return None
     return f"Governance API error: {status_detail(response)}"
+
+
+def _credential_failure(exc: Exception) -> OpenBoxError:
+    """A failure to obtain or attach credentials (signing key, workload token
+    or bootstrap, a timeout while acquiring one) on a retry attempt. Never an
+    outage: as an ``OpenBoxError`` the retry helper re-raises it, so it blocks
+    in every mode instead of failing open. The base's own token/bootstrap I/O
+    already raises ``OpenBoxNetworkError``; this guards anything that does not.
+    """
+    if isinstance(exc, OpenBoxError):
+        return exc
+    return OpenBoxConfigError(f"Could not obtain or attach OpenBox credentials: {exc}")
 
 
 def _give_up(reason: str, attempt: int) -> GovernanceAPIError:
@@ -1054,9 +1070,12 @@ class EvaluationClient:
         def send(attempt_timeout: Any) -> Any:
             nonlocal first
             # Re-signed per attempt: v1 nonces and v2 jtis are single-use.
-            url, headers, body = first or self._prepared(
-                "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
-            )
+            try:
+                url, headers, body = first or self._prepared(
+                    "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+                )
+            except Exception as exc:
+                raise _credential_failure(exc) from exc
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
             headers[REQUEST_ID_HEADER] = request_id or idempotency_key
@@ -1086,9 +1105,12 @@ class EvaluationClient:
 
         async def send(attempt_timeout: Any) -> Any:
             nonlocal first
-            url, headers, body = first or await self._aprepared(
-                "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
-            )
+            try:
+                url, headers, body = first or await self._aprepared(
+                    "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+                )
+            except Exception as exc:
+                raise _credential_failure(exc) from exc
             first = None
             headers[IDEMPOTENCY_HEADER] = idempotency_key
             headers[REQUEST_ID_HEADER] = request_id or idempotency_key

@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   even under `fail_closed`. `EvaluationResult.from_dict` itself stays lenient;
   the strict check is the new `openbox_core.contracts.results.parse_wire_verdict`.
   An approval poll answer with no decision is still pending, as before.
+- **A credential failure always blocks.** A failure to obtain or attach
+  credentials — signing key error, workload bootstrap or token exchange
+  unreachable, rejected or timing out — raises under every `on_api_error`; it
+  is never treated as an outage and never becomes a fail-open ALLOW. This now
+  also holds on a retry attempt, where any exception while re-attaching
+  credentials used to be classified like a network error. Token and bootstrap
+  I/O for the first attempt runs before the retry budget starts, so the first
+  evaluate request keeps its full timeout.
 - **`timeout=None` works with the retry helpers.** `send_with_outage_retry(send,
   None)` (httpx's "no timeout") no longer crashes; with no budget, only the
   attempt limit bounds the retries.
