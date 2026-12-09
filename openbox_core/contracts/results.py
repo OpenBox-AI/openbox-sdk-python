@@ -23,6 +23,7 @@ __all__ = [
     "Patch",
     "PatchDirective",
     "handle_patch",
+    "parse_wire_verdict",
 ]
 
 
@@ -75,6 +76,19 @@ class Verdict(str, Enum):
     def requires_approval(self) -> bool:
         """True if REQUIRE_APPROVAL."""
         return self == Verdict.REQUIRE_APPROVAL
+
+
+# The exact strings Core sends in ``verdict`` (Verdict.MarshalJSON →
+# VerdictToAction): lowercase, unpadded, one per verdict.
+_WIRE_VERDICTS: dict[str, Verdict] = {v.value: v for v in Verdict}
+# ``action``: the same five (what Core puts there today) plus the v1.0
+# spellings an older Core sent before ``verdict`` existed.
+_WIRE_ACTIONS: dict[str, Verdict] = {
+    **_WIRE_VERDICTS,
+    "continue": Verdict.ALLOW,
+    "stop": Verdict.HALT,
+    "require-approval": Verdict.REQUIRE_APPROVAL,
+}
 
 
 @dataclass
@@ -301,32 +315,13 @@ class ApprovalResult:
     raw: dict[str, Any] = field(default_factory=dict)
     patch: Patch | None = None  # Present only on an admin-patch BLOCK
 
-    # Known decision vocabulary for approvals (current values + accepted aliases).
-    # Anything OUTSIDE this set parses to None (pending) — the evaluate-path
-    # leniency of Verdict.from_string (unknown -> ALLOW) is too loose at the
-    # human-approval trust boundary and is not used here.
-    _DECISION_VOCABULARY = frozenset(
-        {
-            "allow",
-            "constrain",
-            "require_approval",
-            "request_approval",
-            "block",
-            "halt",
-            "continue",
-            "stop",
-        }
-    )
-
     @staticmethod
     def _parse_decision(value: Any) -> Verdict | None:
-        """Strict, fail-safe decision parsing: empty/unknown -> None (pending)."""
-        if not isinstance(value, str) or not value.strip():
-            return None
-        normalized = value.strip().lower().replace("-", "_")
-        if normalized not in ApprovalResult._DECISION_VOCABULARY:
-            return None
-        return Verdict.from_string(normalized)
+        """Exact, fail-safe decision parsing: anything not spelled exactly as
+        Core sends it (see ``_WIRE_ACTIONS``) is None — still pending. The
+        evaluate-path leniency of ``Verdict.from_string`` (unknown -> ALLOW)
+        is never used at the human-approval trust boundary."""
+        return _WIRE_ACTIONS.get(value) if isinstance(value, str) else None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ApprovalResult:
@@ -374,6 +369,37 @@ class ApprovalResult:
         if self.verdict is None:
             return True
         return self.verdict in (Verdict.REQUIRE_APPROVAL, Verdict.CONSTRAIN)
+
+
+def parse_wire_verdict(data: Any) -> Verdict | None:
+    """The verdict of a successful (2xx) Core evaluate body — the ONE source of
+    truth for it — or None when the body is malformed. A malformed 200 is a
+    contract violation the caller must block.
+
+    Exact values only: no trimming, no case folding, no aliases in
+    ``verdict``. Core serialises ``verdict`` as one of five lowercase strings
+    and never null or absent (``openbox-core`` ``internal/content/
+    governance.go``: ``GovernanceVerdictPublicResponse.Verdict`` is a plain
+    string set from ``Verdict.String()``, since 2026-01-23). So:
+
+    - ``verdict`` present → it must be exactly one of ``_WIRE_VERDICTS``;
+      null, padded (``" block "``), mixed case (``"Block"``), an alias or
+      any other value is malformed. ``action`` is never consulted then.
+    - ``verdict`` absent → a Core older than 2026-01-23 sent only ``action``
+      (``"continue"``/``"stop"``); it is used only when exactly one of
+      ``_WIRE_ACTIONS``.
+
+    ``EvaluationResult.from_dict`` stays lenient for callers holding their
+    own dicts; on the wire its unknown-reads-as-ALLOW default would turn
+    schema drift into a silent ALLOW.
+    """
+    if not isinstance(data, dict):
+        return None
+    if "verdict" in data:
+        value = data["verdict"]
+        return _WIRE_VERDICTS.get(value) if isinstance(value, str) else None
+    value = data.get("action")
+    return _WIRE_ACTIONS.get(value) if isinstance(value, str) else None
 
 
 def handle_patch(

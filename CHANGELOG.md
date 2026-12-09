@@ -7,11 +7,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-08
+
 ### Fixed
+- **A Core refusal always blocks (PROD-926).** HTTP 401/402/403 — or any body
+  with `refusal: true` — on evaluate or approval polling now raises
+  `GovernanceRefusedError` (a `GovernanceBlockedError`) carrying Core's
+  `message`, `refusal_reason`, status and `upgrade_url`, whatever
+  `on_api_error` says. Previously a 402 (evaluation cap reached, invalid
+  licence) went down the `on_api_error` path and, under the default
+  `fail_open`, the action ran ungoverned. Refusals are never retried. Hook and
+  lifecycle paths route the refusal through the adapter, so frameworks raise
+  their native, non-retryable block.
+- **Outages retry before `on_api_error` applies (PROD-293).** A timeout,
+  network error or 5xx on evaluate is retried up to 3 attempts with backoff,
+  inside the existing `timeout_seconds`. The first attempt gets the whole
+  timeout, so a slow but healthy Core answers exactly as before; retries only
+  use what is left, so they follow fast failures (connection refused/reset,
+  5xx) and never stretch the worst-case latency. Each attempt is re-signed (nonces/jtis are
+  single-use) and every attempt of one evaluation sends the same
+  `Idempotency-Key`, so Core answers a retry of an already-applied event with
+  the original verdict instead of recording it twice. Other 4xx (400, 404,
+  409, 413, 422) are not retried.
+- **A fail-open is never silent (PROD-293).** Every fail-open logs at ERROR
+  (`OpenBox governance unavailable — action allowed without policy evaluation
+  (fail_open): <status or error class>: <Core message>`) and calls the
+  `on_fallback` callback (`OpenBoxConfig.on_fallback` /
+  `EvaluationClient(on_fallback=...)`) with the fallback result. The callback
+  may be `async`: `aevaluate` awaits it, `evaluate` schedules it on the running
+  event loop or runs it to completion when there is none. A callback that
+  raises `Exception` is logged and never changes the outcome.
+- **A malformed 200 blocks (PROD-293).** A 2xx evaluate response is parsed by
+  one strict parser, `openbox_core.contracts.results.parse_wire_verdict`, whose
+  verdict is the one returned. Exact values only: `verdict` must be exactly
+  `allow`, `constrain`, `require_approval`, `block` or `halt` — no trimming,
+  case folding or aliases, and null is not a value. Only a body with no
+  `verdict` key at all (a Core older than 2026-01-23 sent `action` alone) falls
+  back to `action`, and only when it is exactly one of those five or
+  `continue`/`stop`/`require-approval`. Anything else — not a JSON object, a
+  padded `" block "`, `"Block"`, `{"verdict": null, "action": "continue"}` — is a
+  contract violation: logged at ERROR, a BLOCK under every `on_api_error`, and
+  no `on_fallback`. It used to read as a silent ALLOW, even under
+  `fail_closed`. `EvaluationResult.from_dict` itself stays lenient. Approval
+  answers use the same exact spelling: anything else, a padded `" allow "`
+  included, is still pending.
+- **A credential failure always blocks.** A failure to obtain or attach
+  credentials — signing key error, workload bootstrap or token exchange
+  unreachable, rejected or timing out — raises under every `on_api_error`; it
+  is never treated as an outage and never becomes a fail-open ALLOW. This now
+  also holds on a retry attempt, where any exception while re-attaching
+  credentials used to be classified like a network error. Token and bootstrap
+  I/O for the first attempt runs before the retry budget starts, so the first
+  evaluate request keeps its full timeout.
+- **An undecodable 2xx blocks.** A response whose body cannot be decoded (say
+  a gzip `Content-Encoding` over bytes that are not gzip, from a broken proxy)
+  used to raise `DecodingError`, which was read as "unreachable" and failed
+  open. Its status now classifies it: a 2xx is a malformed verdict (BLOCK in
+  every mode, logged at ERROR), a 401/402/403 a refusal, a 5xx an outage.
+- **The retry budget is the configured evaluate timeout.** `EvaluationClient`
+  budgets outage retries on `timeout_seconds`, not on the largest field of its
+  `httpx.Timeout`. A subclass with a 60 s read floor and `timeout_seconds=0.5`
+  used to get a 60 s budget (3 attempts after a 0.5 s connect timeout); it
+  now gets 0.5 s. The first attempt still gets the full timeout shape. The
+  helpers take `budget_seconds=` for the same purpose.
+- **`timeout=None` works with the retry helpers.** `send_with_outage_retry(send,
+  None)` (httpx's "no timeout") no longer crashes; with no budget, only the
+  attempt limit bounds the retries.
+- **Retries are metered once.** Every evaluate attempt sends `X-Request-ID`, the
+  key Core dedupes evaluation metering on: by default one value per call,
+  shared by its retries; `evaluate(payload, request_id=...)` /
+  `aevaluate(..., request_id=...)` lets a framework SDK pass a stable one for
+  re-sends of the same event.
+- New public helpers for framework SDKs that keep their own HTTP path:
+  `openbox_core.errors.classify_refusal` / `error_body_message` and
+  `openbox_core.client.send_with_outage_retry` / `asend_with_outage_retry` /
+  `status_detail` / `IDEMPOTENCY_HEADER` / `REQUEST_ID_HEADER` /
+  `FAIL_OPEN_LOG_MESSAGE`, so every SDK classifies refusals and retries
+  outages the same way.
 - Capture streamed text response bodies for sync/async `httpx` and `httpx2`
   requests without consuming the stream ahead of the caller. Emit completed
   telemetry once on EOF, close, or read failure, with bounded body capture and
   the original span/activity identity preserved.
+
+### Changed
+- **OpenTelemetry pins widened.** `opentelemetry-api` / `opentelemetry-sdk` now
+  `>=1.45.2,<1.46` and the instrumentation packages `>=0.66b2,<0.67b0`
+  (were `<1.40` / `<0.61b0` since the scaffold, with no stated reason). The
+  old cap forced dependents down to 1.39.1, which carries GHSA-mf5v-w3w3-f6cg
+  and GHSA-xcq7-p3pf-p88h.
+- On evaluate and approval polling, a 401/403 now raises
+  `GovernanceAuthRefusedError`: a `GovernanceRefusedError` that is ALSO an
+  `OpenBoxAuthError` — and, for a signed request with a signing reason code,
+  `GovernanceSigningRefusedError`, also an `OpenBoxSigningError` carrying
+  `reason_code`. Code written against 1.4.0 that catches the old classes keeps
+  blocking (published framework SDKs float on this package; LangGraph 1.2.0's
+  catch-all would otherwise fail open). The typed auth error is also chained
+  as `__cause__`. A 402 or a `refusal: true` body raises plain
+  `GovernanceRefusedError`. `validate_api_key`, handoffs and transition
+  preflight still raise the typed auth errors.
+- A 1xx/3xx evaluate response follows `on_api_error` as a request error; only
+  a 2xx is parsed as a verdict.
+- A non-httpx exception raised while sending an evaluation (not a timeout,
+  network error or 5xx) now propagates instead of becoming a fail-open ALLOW.
 
 ## [1.4.0] - 2026-10-02
 

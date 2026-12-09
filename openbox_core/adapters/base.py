@@ -126,7 +126,11 @@ class CoreAdapter:
     @staticmethod
     def _raise_stop(result: EvaluationResult) -> NoReturn:
         from ..contracts.results import Verdict
+        from ..errors import GovernanceRefusedError
 
+        refusal = GovernanceRefusedError.from_result(result)
+        if refusal is not None:
+            raise refusal
         if result.verdict is Verdict.HALT:
             raise GovernanceHaltError(result.reason or "Halted by governance policy")
         raise GovernanceBlockedError(

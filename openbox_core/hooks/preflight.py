@@ -23,7 +23,12 @@ from ..approvals import ApprovalPoller
 from ..contracts.events import EventEnvelope
 from ..contracts.otel_spans import HookType, Stage
 from ..contracts.results import EvaluationResult, Verdict
-from ..errors import ContractError, GovernanceAPIError, GovernanceBlockedError
+from ..errors import (
+    ContractError,
+    GovernanceAPIError,
+    GovernanceBlockedError,
+    GovernanceRefusedError,
+)
 from ..hooks.events import build_hook_event, resolve_context
 from ..runtime import OpenBoxRuntime
 
@@ -76,6 +81,8 @@ class HookRuntime:
             return True
         try:
             result = self._gate.preflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()  # BLOCK via the adapter, below
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return self._decide_started(result, span, sync=True)
@@ -94,6 +101,8 @@ class HookRuntime:
             return True
         try:
             result = await self._gate.apreflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return await self._adecide_started(result, span)

@@ -94,12 +94,16 @@ class TestFailOpen:
         result = make_client(handler).evaluate({"x": 1})
         assert result.fallback_used is True
 
-    def test_unparseable_body_returns_fallback_allow(self):
+    def test_unparseable_200_body_blocks(self):
+        """A 200 that is not a verdict is a contract violation: BLOCK, never a
+        fail-open ALLOW (see test_refusals_and_outages.TestMalformed200Blocks)."""
+
         def handler(request):
             return httpx.Response(200, content=b"<html>not json</html>")
 
         result = make_client(handler).evaluate({"x": 1})
-        assert result.fallback_used is True
+        assert result.verdict is Verdict.BLOCK
+        assert result.fallback_used is False
 
     async def test_async_network_error_fallback(self):
         def handler(request):
