@@ -387,7 +387,7 @@ class EvaluationClient:
         api_url: str,
         api_key: str,
         *,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float | None = 30.0,
         on_api_error: str = "fail_open",
         identity: AgentIdentity | OktaAgentIdentity | None = None,
         okta_bootstrap_private_key: str | None = None,
@@ -402,7 +402,8 @@ class EvaluationClient:
         """Args:
         api_url: Core base URL (no trailing slash needed).
         api_key: Bearer API key.
-        timeout_seconds: Per-request timeout.
+        timeout_seconds: Per-request timeout; None is httpx's "no timeout"
+            (evaluate retries are then bounded by the attempt limit only).
         on_api_error: "fail_open" (default) or "fail_closed".
         identity: Loaded identity for signed requests — an
             ``AgentIdentity`` selects v1 OpenBox DID routes, an
