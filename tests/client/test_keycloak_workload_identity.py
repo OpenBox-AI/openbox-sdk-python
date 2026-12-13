@@ -412,3 +412,129 @@ class TestWorkloadTransitionProof:
         )
 
         assert result == {"proof_verified": True}
+
+
+class CredentialFailureServer(WorkloadServer):
+    """Token endpoint fails on the ``fail_on``-th exchange (1-based); evaluate
+    answers ``evaluate_status``."""
+
+    def __init__(self, *, token_error=None, fail_on=1, bootstrap_error=None, evaluate_status=200):
+        super().__init__()
+        self.token_error = token_error
+        self.fail_on = fail_on
+        self.bootstrap_error = bootstrap_error
+        self.evaluate_status = evaluate_status
+        self.exchanges = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == AUTH_BOOTSTRAP_PATH_V3 and self.bootstrap_error is not None:
+            self.calls.append(request)
+            raise self.bootstrap_error
+        if str(request.url) == TOKEN_ENDPOINT:
+            self.calls.append(request)
+            self.exchanges += 1
+            if self.token_error is not None and self.exchanges >= self.fail_on:
+                raise self.token_error
+            return httpx.Response(
+                200,
+                json={"access_token": "t", "token_type": "Bearer", "expires_in": 300},
+            )
+        if request.url.path == "/api/v3/governance/evaluate":
+            self.calls.append(request)
+            return httpx.Response(self.evaluate_status, json={"verdict": "allow"})
+        return super().__call__(request)
+
+    def evaluations(self) -> int:
+        return sum(1 for r in self.calls if r.url.path == "/api/v3/governance/evaluate")
+
+
+def _credential_client(server: CredentialFailureServer, on_api_error: str) -> EvaluationClient:
+    transport = httpx.MockTransport(server)
+    fallbacks: list = []
+    client = EvaluationClient(
+        API_URL,
+        API_KEY,
+        workload_private_key=PRIVATE_KEY,
+        on_api_error=on_api_error,
+        on_fallback=fallbacks.append,
+        transport=transport,
+        async_transport=transport,
+    )
+    client.fallbacks = fallbacks  # type: ignore[attr-defined]
+    return client
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+class TestCredentialFailureBlocksEvaluate:
+    """A failure to obtain or attach credentials blocks under every policy: it
+    raises, it is never an outage, and it never becomes a fail-open ALLOW."""
+
+    def test_token_exchange_timeout(self, on_api_error):
+        server = CredentialFailureServer(token_error=httpx.ReadTimeout("slow keycloak"))
+        client = _credential_client(server, on_api_error)
+        with pytest.raises(OpenBoxNetworkError, match="token exchange"):
+            client.evaluate({"x": 1})
+        assert server.evaluations() == 0
+        assert client.fallbacks == []
+
+    async def test_bootstrap_unreachable(self, on_api_error):
+        server = CredentialFailureServer(bootstrap_error=httpx.ConnectError("down"))
+        client = _credential_client(server, on_api_error)
+        with pytest.raises(OpenBoxNetworkError, match="bootstrap"):
+            await client.aevaluate({"x": 1})
+        assert server.evaluations() == 0
+
+    def test_token_rejected(self, on_api_error):
+        server = WorkloadServer(token_status=401)
+        client = _credential_client(server, on_api_error)  # type: ignore[arg-type]
+        with pytest.raises(OpenBoxAuthError):
+            client.evaluate({"x": 1})
+
+    @pytest.mark.parametrize("sync", [True, False])
+    async def test_token_refresh_failing_on_a_retry_is_not_an_outage(
+        self, monkeypatch, on_api_error, sync
+    ):
+        """Attempt 1 hits a 503; the retry must re-exchange the token, and that
+        times out. The evaluate raises — it is not retried as an outage and
+        does not fail open after the attempts run out."""
+        _tokens_always_stale(monkeypatch)
+        server = CredentialFailureServer(
+            token_error=httpx.ReadTimeout("slow keycloak"), fail_on=2, evaluate_status=503
+        )
+        client = _credential_client(server, on_api_error)
+        with pytest.raises(OpenBoxNetworkError, match="token exchange"):
+            if sync:
+                client.evaluate({"x": 1})
+            else:
+                await client.aevaluate({"x": 1})
+        assert server.evaluations() == 1
+        assert client.fallbacks == []
+
+
+def _tokens_always_stale(monkeypatch) -> None:
+    from openbox_core.workload_identity import WorkloadAccessToken
+
+    monkeypatch.setattr(WorkloadAccessToken, "is_fresh", lambda self, now=None: False)
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+def test_signing_failure_on_a_retry_raises(monkeypatch, on_api_error):
+    """Any exception while re-attaching credentials on a retry — even one that
+    is not an OpenBoxError, such as a raw httpx error from a future identity
+    path — raises instead of being read as an evaluate outage."""
+    server = CredentialFailureServer(evaluate_status=503)
+    client = _credential_client(server, on_api_error)
+    real = client._prepared
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise httpx.ConnectTimeout("identity provider timed out")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(client, "_prepared", flaky)
+    with pytest.raises(OpenBoxConfigError, match="credentials"):
+        client.evaluate({"x": 1})
+    assert server.evaluations() == 1
+    assert client.fallbacks == []

@@ -195,7 +195,9 @@ class OpenBoxConfig:
     api_key: str = ""
     timeout_seconds: float = 30.0
     on_api_error: str = "fail_open"  # "fail_open" | "fail_closed"
-    on_fallback: Any = None  # reserved passthrough for fallback callbacks
+    # Called with the fallback EvaluationResult whenever fail_open lets an action
+    # run without a policy decision (see EvaluationClient). Never changes the outcome.
+    on_fallback: Any = None
     agent_name: str | None = None
     agent_did: str | None = None
     agent_private_key: str | None = field(default=None, repr=False)  # never in repr

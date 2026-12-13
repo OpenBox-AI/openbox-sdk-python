@@ -23,7 +23,12 @@ from ..approvals import ApprovalPoller
 from ..contracts.events import EventEnvelope
 from ..contracts.otel_spans import HookType, Stage
 from ..contracts.results import EvaluationResult, Verdict
-from ..errors import ContractError, GovernanceAPIError, GovernanceBlockedError
+from ..errors import (
+    ContractError,
+    GovernanceAPIError,
+    GovernanceBlockedError,
+    GovernanceRefusedError,
+)
 from ..hooks.events import build_hook_event, resolve_context
 from ..runtime import OpenBoxRuntime
 
@@ -76,6 +81,8 @@ class HookRuntime:
             return True
         try:
             result = self._gate.preflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()  # BLOCK via the adapter, below
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return self._decide_started(result, span, sync=True)
@@ -94,6 +101,8 @@ class HookRuntime:
             return True
         try:
             result = await self._gate.apreflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return await self._adecide_started(result, span)
@@ -183,7 +192,7 @@ class HookRuntime:
 
         An adapter exposing ``handle_approval_sync`` owns the flow. Returning
         normally means approved. Without that seam, drive the core poller;
-        no poller / no approval_id ⇒ fail safe: blocked (the operation must
+        no poller / no activity id ⇒ fail safe: blocked (the operation must
         not run on an unresolved approval).
         """
         ctx = resolve_context(self._store, span)
@@ -194,7 +203,7 @@ class HookRuntime:
             # for skip-HITL decisions and framework buffer correlation.
             adapter_sync(result, context=ctx)
             return True
-        if self._sync_poller is None or not result.approval_id or ctx is None:
+        if self._sync_poller is None or ctx is None or not ctx.activity_id:
             self._mark_stopped(result, span)
             self._adapter.raise_hook_blocked(result)  # NoReturn by contract
             # Defense in depth: a misbehaving adapter that RETURNS from its
