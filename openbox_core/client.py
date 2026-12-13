@@ -1210,12 +1210,22 @@ class EvaluationClient:
         except Exception:
             data = None
         verdict = parse_wire_verdict(data)
-        if verdict is None:
+        result: EvaluationResult | None = None
+        if verdict is not None:
+            try:
+                result = EvaluationResult.from_dict(data)
+            except Exception:
+                # A valid verdict next to a malformed side field (e.g. a
+                # non-object guardrails_result): the raw error would escape to
+                # callers that turn unexpected errors into fail-open.
+                result = None
+        if verdict is None or result is None:
             # A 2xx without a usable verdict is a contract violation, not an
             # outage: the loose parser would read it as ALLOW, and fail_open
             # would let schema drift switch governance off. Block, loudly.
+            problem = "no valid verdict" if verdict is None else "malformed fields"
             reason = (
-                "Governance API returned a malformed response (no valid verdict): "
+                f"Governance API returned a malformed response ({problem}): "
                 f"HTTP {response.status_code} {response.text[:200]!r}"
             )
             logger.error("OpenBox governance contract violation — action blocked: %s", reason)
@@ -1226,7 +1236,6 @@ class EvaluationClient:
                 reason=reason,
                 raw={"verdict": Verdict.BLOCK.value, "reason": reason, "malformed_response": True},
             )
-        result = EvaluationResult.from_dict(data)
         # parse_wire_verdict is the one source of truth for the verdict; the
         # lenient from_dict only fills the other fields.
         result.verdict = verdict

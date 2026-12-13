@@ -621,6 +621,11 @@ MALFORMED_200 = [
     pytest.param({"verdict": "Verdict.ALLOW"}, id="enum-repr"),
     pytest.param([{"verdict": "allow"}], id="not-an-object"),
     pytest.param(b"<html>ok</html>", id="not-json"),
+    # A valid verdict next to a malformed side field: the whole body is
+    # malformed, so even a valid ALLOW blocks (never a raw AttributeError).
+    pytest.param({"verdict": "block", "guardrails_result": [1]}, id="block-guardrails-list"),
+    pytest.param({"verdict": "halt", "guardrails_result": "x"}, id="halt-guardrails-str"),
+    pytest.param({"verdict": "allow", "guardrails_result": 5}, id="allow-guardrails-int"),
 ]
 
 
