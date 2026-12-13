@@ -97,12 +97,14 @@ class CoreAdapter:
     async def handle_approval(
         self, result: EvaluationResult, context: ActivityContext | None = None
     ) -> None:
-        if self._poller is None or not result.approval_id:
+        # Core never assigns ``approval_id``; the poll is keyed by
+        # (workflow_id, run_id, activity_id), so gate on those, not on it.
+        workflow_id, run_id, activity_id = _approval_poll_ids(result, context)
+        if self._poller is None or not activity_id:
             raise ApprovalRejectedError(
                 "REQUIRE_APPROVAL verdict but no approval flow is configured — "
                 "failing safe (operation not run)"
             )
-        workflow_id, run_id, activity_id = _approval_poll_ids(result, context)
         approval = await self._poller.await_decision(workflow_id, run_id, activity_id)
         if approval.allow_shaped:
             return
