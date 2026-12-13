@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.4.1] - 2026-12-08
+## [1.5.0] - 2026-12-08
 
 ### Fixed
 - **A Core refusal always blocks (PROD-926).** HTTP 401/402/403 — or any body
