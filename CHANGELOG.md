@@ -64,6 +64,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to raise `DecodingError`, which was read as "unreachable" and failed
   open. Its status now classifies it: a 2xx is a malformed verdict (BLOCK in
   every mode, logged at ERROR), a 401/402/403 a refusal, a 5xx an outage.
+- **A valid verdict next to a malformed field blocks.** A 2xx whose verdict
+  is valid but whose other fields cannot be read (say a `guardrails_result`
+  that is a list or a string) used to raise a raw `AttributeError`, which
+  LangGraph 1.2.0's catch-all turns into a fail-open. It is now the same
+  malformed-response BLOCK as a missing verdict, in every mode, logged at
+  ERROR — even when the verdict is `allow`.
+- **An approved Core REQUIRE_APPROVAL runs.** `CoreAdapter.handle_approval` and
+  the sync hook fallback rejected every REQUIRE_APPROVAL with no
+  `approval_id`, before polling — and Core never sends one — so HITL through
+  the base adapter always rejected, even when the approver approved. They now
+  reject only when there is no approval poller or no activity id to poll for;
+  otherwise they poll by workflow, run and activity id. An approved action runs
+  once; a rejected or expired one still does not run.
 - **The retry budget is the configured evaluate timeout.** `EvaluationClient`
   budgets outage retries on `timeout_seconds`, not on the largest field of its
   `httpx.Timeout`. A subclass with a 60 s read floor and `timeout_seconds=0.5`
