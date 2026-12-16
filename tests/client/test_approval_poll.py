@@ -22,14 +22,7 @@ class TestClientPollApproval:
     def test_parses_approval_result(self):
         def handler(request):
             assert request.url.path == APPROVAL_PATH
-            return httpx.Response(
-                200,
-                json={
-                    "action": "allow",
-                    "approval_expiration_time": "2099-01-01T00:00:00Z",
-                    "id": "app-1",
-                },
-            )
+            return httpx.Response(200, json={"action": "allow", "id": "app-1"})
 
         result = make_client(handler).poll_approval(*ARGS)
         assert result.verdict is Verdict.ALLOW
@@ -49,7 +42,9 @@ class TestClientPollApproval:
 
     def test_past_expiration_sets_expired(self):
         def handler(request):
-            return httpx.Response(200, json={"approval_expiration_time": "2020-01-01T00:00:00Z"})
+            return httpx.Response(
+                200, json={"approval_expiration_time": "2020-01-01T00:00:00Z"}
+            )
 
         result = make_client(handler).poll_approval(*ARGS)
         assert result.expired is True
@@ -77,21 +72,9 @@ class TestApprovalPollerLoop:
 
         return make_client(handler), calls
 
-    def test_malformed_success_cannot_keep_wait_alive(self):
-        client, calls = self._sequenced_client([{}, {"action": "unknown"}])
-        with pytest.raises(ApprovalTimeoutError):
-            ApprovalPoller(
-                client, poll_interval_seconds=0, max_consecutive_failures=2
-            ).wait_for_decision(*ARGS)
-        assert calls["n"] == 2
-
     def test_polls_until_allow(self):
         client, calls = self._sequenced_client(
-            [
-                {"action": "require_approval"},
-                {"action": "require_approval"},
-                {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"},
-            ]
+            [{"verdict": "require_approval"}, {"verdict": "require_approval"}, {"action": "allow"}]
         )
         poller = ApprovalPoller(client, poll_interval_seconds=0.0)
         result = poller.wait_for_decision(*ARGS)
@@ -100,10 +83,7 @@ class TestApprovalPollerLoop:
 
     def test_poll_failures_keep_polling(self):
         client, calls = self._sequenced_client(
-            [
-                httpx.ConnectError("down"),
-                {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"},
-            ]
+            [httpx.ConnectError("down"), {"action": "allow"}]
         )
         poller = ApprovalPoller(client, poll_interval_seconds=0.0)
         assert poller.wait_for_decision(*ARGS).allow_shaped
@@ -121,17 +101,14 @@ class TestApprovalPollerLoop:
         assert result.expired
 
     def test_timeout_budget_raises(self):
-        client, _ = self._sequenced_client([{"action": "require_approval"}])
+        client, _ = self._sequenced_client([{"verdict": "require_approval"}])
         poller = ApprovalPoller(client, poll_interval_seconds=0.0, max_wait_seconds=0.0)
         with pytest.raises(ApprovalTimeoutError):
             poller.wait_for_decision(*ARGS)
 
     async def test_async_polls_until_allow(self):
         client, calls = self._sequenced_client(
-            [
-                {"action": "require_approval"},
-                {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"},
-            ]
+            [{"verdict": "require_approval"}, {"action": "allow"}]
         )
         poller = ApprovalPoller(client, poll_interval_seconds=0.0)
         result = await poller.await_decision(*ARGS)
@@ -139,9 +116,7 @@ class TestApprovalPollerLoop:
         assert calls["n"] == 2
 
     def test_backoff_growth_capped(self):
-        client, _ = self._sequenced_client(
-            [{"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"}]
-        )
+        client, _ = self._sequenced_client([{"action": "allow"}])
         poller = ApprovalPoller(
             client, poll_interval_seconds=1.0, backoff_multiplier=10.0, max_interval_seconds=5.0
         )
@@ -157,7 +132,9 @@ class TestConsecutiveFailureBudget:
             raise httpx.ConnectError("core is down")
 
         client = make_client(handler)
-        poller = ApprovalPoller(client, poll_interval_seconds=0.0, max_consecutive_failures=3)
+        poller = ApprovalPoller(
+            client, poll_interval_seconds=0.0, max_consecutive_failures=3
+        )
         with pytest.raises(ApprovalTimeoutError):
             poller.wait_for_decision(*ARGS)
 
@@ -166,10 +143,10 @@ class TestConsecutiveFailureBudget:
         sequence = [
             httpx.ConnectError("down"),
             httpx.ConnectError("down"),
-            {"action": "require_approval", "approval_expiration_time": "2099-01-01T00:00:00Z"},
+            {"verdict": "require_approval"},  # success resets the failure count
             httpx.ConnectError("down"),
             httpx.ConnectError("down"),
-            {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"},
+            {"action": "allow"},
         ]
 
         def handler(request):

@@ -19,7 +19,7 @@ import asyncio
 import time
 
 from .client import EvaluationClient
-from .contracts.results import ApprovalResult, Verdict
+from .contracts.results import ApprovalResult
 from .errors import ApprovalTimeoutError
 
 __all__ = ["ApprovalPoller"]
@@ -67,29 +67,22 @@ class ApprovalPoller:
     def _is_terminal(result: ApprovalResult | None) -> bool:
         return result is not None and not result.is_pending()
 
-    @staticmethod
-    def _valid_pending(result: ApprovalResult | None) -> bool:
-        # Malformed successes must not reset the failure budget indefinitely.
-        return (
-            result is not None
-            and result.verdict == Verdict.REQUIRE_APPROVAL
-            and bool(result.approval_expiration_time)
-        )
-
-    def wait_for_decision(self, workflow_id: str, run_id: str, activity_id: str) -> ApprovalResult:
+    def wait_for_decision(
+        self, workflow_id: str, run_id: str, activity_id: str
+    ) -> ApprovalResult:
         """Block until the approval is decided/expired, or the budget runs out."""
         started_at = time.monotonic()
         attempt = 0
         consecutive_failures = 0
         while True:
             result = self._client.poll_approval(workflow_id, run_id, activity_id)
-            if self._timed_out(started_at):
-                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
             if self._is_terminal(result):
                 return result  # type: ignore[return-value]
-            consecutive_failures = 0 if self._valid_pending(result) else consecutive_failures + 1
+            consecutive_failures = consecutive_failures + 1 if result is None else 0
             if consecutive_failures >= self._max_consecutive_failures:
                 raise ApprovalTimeoutError()
+            if self._timed_out(started_at):
+                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
             time.sleep(self._next_interval(attempt))
             attempt += 1
 
@@ -102,12 +95,12 @@ class ApprovalPoller:
         consecutive_failures = 0
         while True:
             result = await self._client.apoll_approval(workflow_id, run_id, activity_id)
-            if self._timed_out(started_at):
-                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
             if self._is_terminal(result):
                 return result  # type: ignore[return-value]
-            consecutive_failures = 0 if self._valid_pending(result) else consecutive_failures + 1
+            consecutive_failures = consecutive_failures + 1 if result is None else 0
             if consecutive_failures >= self._max_consecutive_failures:
                 raise ApprovalTimeoutError()
+            if self._timed_out(started_at):
+                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
             await asyncio.sleep(self._next_interval(attempt))
             attempt += 1

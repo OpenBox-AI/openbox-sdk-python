@@ -51,14 +51,10 @@ class TestStartedVerdicts:
         hook_runtime = HookRuntime(runtime)
         token = self._bound(store)
         try:
-            assert (
-                hook_runtime.preflight(
-                    FakeSpan(),
-                    hook_type=HookType.HTTP_REQUEST,
-                    fields={"http_method": "GET", "http_url": "https://x"},
-                )
-                is True
-            )
+            assert hook_runtime.preflight(
+                FakeSpan(), hook_type=HookType.HTTP_REQUEST,
+                fields={"http_method": "GET", "http_url": "https://x"},
+            ) is True
         finally:
             store.reset(token)
         payload = fake_core.payloads[0]
@@ -107,15 +103,8 @@ class TestStartedVerdicts:
 class TestApprovalFlows:
     def test_sync_approval_allowed_proceeds(self, store, adapter):
         fake_core = FakeCore(
-            {
-                "verdict": "require_approval",
-                "approval_expiration_time": "2099-01-01T00:00:00Z",
-                "approval_id": "app-1",
-            },  # evaluate
-            {
-                "action": "allow",
-                "approval_expiration_time": "2099-01-01T00:00:00Z",
-            },  # approval poll
+            {"verdict": "require_approval", "approval_id": "app-1"},  # evaluate
+            {"action": "allow"},  # approval poll
         )
         runtime = build_runtime(fake_core, adapter, store)
         runtime.config.hitl.poll_interval_ms = 0
@@ -128,11 +117,7 @@ class TestApprovalFlows:
 
     def test_sync_approval_rejected_blocks(self, store, adapter):
         fake_core = FakeCore(
-            {
-                "verdict": "require_approval",
-                "approval_expiration_time": "2099-01-01T00:00:00Z",
-                "approval_id": "app-1",
-            },
+            {"verdict": "require_approval", "approval_id": "app-1"},
             {"action": "block", "reason": "human said no"},
         )
         runtime = build_runtime(fake_core, adapter, store)
@@ -147,9 +132,7 @@ class TestApprovalFlows:
         assert store.is_activity_aborted(ACTIVITY_CTX.workflow_id, ACTIVITY_CTX.activity_id)
 
     def test_sync_approval_without_hitl_fails_safe(self, store, adapter):
-        fake_core = FakeCore(
-            {"verdict": "require_approval", "approval_expiration_time": "2099-01-01T00:00:00Z"}
-        )  # no approval_id
+        fake_core = FakeCore({"verdict": "require_approval"})  # no approval_id
         runtime = build_runtime(fake_core, adapter, store)
         hook_runtime = HookRuntime(runtime)
         token = store.bind(ACTIVITY_CTX)
@@ -160,19 +143,11 @@ class TestApprovalFlows:
             store.reset(token)
 
     async def test_async_approval_delegates_to_adapter(self, store, adapter):
-        fake_core = FakeCore(
-            {
-                "verdict": "require_approval",
-                "approval_expiration_time": "2099-01-01T00:00:00Z",
-                "approval_id": "app-1",
-            }
-        )
+        fake_core = FakeCore({"verdict": "require_approval", "approval_id": "app-1"})
         hook_runtime = HookRuntime(build_runtime(fake_core, adapter, store))
         token = store.bind(ACTIVITY_CTX)
         try:
-            assert (
-                await hook_runtime.apreflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST) is True
-            )
+            assert await hook_runtime.apreflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST) is True
         finally:
             store.reset(token)
         assert len(adapter.approvals) == 1
@@ -181,13 +156,7 @@ class TestApprovalFlows:
         from openbox_core.errors import ApprovalRejectedError
 
         adapter.approve_next = False
-        fake_core = FakeCore(
-            {
-                "verdict": "require_approval",
-                "approval_expiration_time": "2099-01-01T00:00:00Z",
-                "approval_id": "app-1",
-            }
-        )
+        fake_core = FakeCore({"verdict": "require_approval", "approval_id": "app-1"})
         hook_runtime = HookRuntime(build_runtime(fake_core, adapter, store))
         token = store.bind(ACTIVITY_CTX)
         try:
@@ -217,9 +186,7 @@ class TestCompletedTelemetry:
             hook_runtime.completed(FakeSpan(), hook_type=HookType.HTTP_REQUEST)  # NO raise
         finally:
             store.reset(token)
-        assert store.is_activity_aborted(
-            ACTIVITY_CTX.workflow_id, ACTIVITY_CTX.activity_id
-        )  # future execution blocked
+        assert store.is_activity_aborted(ACTIVITY_CTX.workflow_id, ACTIVITY_CTX.activity_id)  # future execution blocked
         assert adapter.completed_results[0].verdict is Verdict.BLOCK
 
     async def test_async_completed(self, fake_core, adapter, store):

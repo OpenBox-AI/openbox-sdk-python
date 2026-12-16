@@ -24,7 +24,7 @@ from .context import ContextStore, default_context_store
 from .contracts.context import ActivityContext
 from .contracts.events import EventEnvelope
 from .contracts.results import EvaluationResult, Verdict
-from .errors import GovernanceBlockedError, GuardrailsValidationError
+from .errors import GuardrailsValidationError
 from .gate import GovernanceGate
 
 __all__ = ["OpenBoxRuntime"]
@@ -56,31 +56,25 @@ class OpenBoxRuntime:
         # (older adapters take only ``result``) — see adapter_accepts_context.
         self._approval_accepts_context = adapter_accepts_context(self.adapter.handle_approval)
         self.context_store = context_store if context_store is not None else default_context_store()
-        self.client = (
-            client
-            if client is not None
-            else EvaluationClient(
-                config.api_url,
-                config.api_key,
-                timeout_seconds=config.timeout_seconds,
-                on_api_error=config.on_api_error,
-                # Mutually exclusive by config validation — at most one is non-None.
-                identity=config.load_okta_identity() or config.load_identity(),
-                # Non-None only in bootstrap mode, where load_okta_identity() returns
-                # None because Core has not supplied the metadata yet.
-                okta_bootstrap_private_key=config.okta_bootstrap_private_key(),
-                workload_private_key=config.keycloak_workload_private_key(),
-                sdk_version=config.sdk_version,
-                sdk_engine=config.sdk_engine,
-                sdk_language=config.sdk_language,
-            )
+        self.client = client if client is not None else EvaluationClient(
+            config.api_url,
+            config.api_key,
+            timeout_seconds=config.timeout_seconds,
+            on_api_error=config.on_api_error,
+            # Mutually exclusive by config validation — at most one is non-None.
+            identity=config.load_okta_identity() or config.load_identity(),
+            # Non-None only in bootstrap mode, where load_okta_identity() returns
+            # None because Core has not supplied the metadata yet.
+            okta_bootstrap_private_key=config.okta_bootstrap_private_key(),
+            workload_private_key=config.keycloak_workload_private_key(),
+            sdk_version=config.sdk_version,
+            sdk_engine=config.sdk_engine,
+            sdk_language=config.sdk_language,
         )
         self.gate = GovernanceGate(
             self.client,
             config,
-            payload_builder=payload_builder
-            if payload_builder is not None
-            else _default_payload_builder(config),
+            payload_builder=payload_builder if payload_builder is not None else _default_payload_builder(config),
         )
         self._instrumentation_manager: Any = None  # set by install_instrumentation
 
@@ -130,18 +124,11 @@ class OpenBoxRuntime:
             return result
         return self._enforce_lifecycle(result, drive_approval=False)
 
-    def _enforce_lifecycle(
-        self, result: EvaluationResult, *, drive_approval: bool
-    ) -> EvaluationResult:
-        if (
-            result.verdict.should_stop()
-            or result.verdict is Verdict.CONSTRAIN
-            or result.fallback_used
-        ):
+    def _enforce_lifecycle(self, result: EvaluationResult, *, drive_approval: bool) -> EvaluationResult:
+        if result.verdict.should_stop():
             if result.verdict is Verdict.HALT:
                 self.context_store.request_halt()
             self.adapter.raise_lifecycle_blocked(result)
-            raise GovernanceBlockedError(result.verdict, result.reason or "No verified permission")
         self._check_guardrails(result)
         return result
 
@@ -181,9 +168,7 @@ def _approval_context_from_event(event: EventEnvelope) -> ActivityContext:
     def _s(value: Any) -> str | None:
         return value if isinstance(value, str) else None
 
-    activity_id = (
-        event.activity_id if event.activity_id is not None else _s(payload.get("activity_id"))
-    )
+    activity_id = event.activity_id if event.activity_id is not None else _s(payload.get("activity_id"))
     return ActivityContext(
         workflow_id=_s(payload.get("workflow_id")),
         run_id=_s(payload.get("run_id")),

@@ -194,7 +194,7 @@ class OpenBoxConfig:
     api_url: str = ""
     api_key: str = ""
     timeout_seconds: float = 30.0
-    on_api_error: str = "fail_closed"
+    on_api_error: str = "fail_open"  # "fail_open" | "fail_closed"
     on_fallback: Any = None  # reserved passthrough for fallback callbacks
     agent_name: str | None = None
     agent_did: str | None = None
@@ -294,9 +294,9 @@ class OpenBoxConfig:
                 f"timeout_seconds must be numeric, got {self.timeout_seconds!r}"
             ) from None
 
-        if self.on_api_error != "fail_closed":
+        if self.on_api_error not in ("fail_open", "fail_closed"):
             raise OpenBoxConfigError(
-                f"on_api_error must be 'fail_closed', got {self.on_api_error!r}"
+                f"on_api_error must be 'fail_open' or 'fail_closed', got {self.on_api_error!r}"
             )
 
         self._resolve_identity_method()

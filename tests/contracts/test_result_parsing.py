@@ -1,7 +1,5 @@
 """EvaluationResult / GuardrailsResult / Verdict parsing tests."""
 
-import pytest
-
 from openbox_core.contracts.results import (
     EvaluationResult,
     GuardrailsResult,
@@ -10,21 +8,18 @@ from openbox_core.contracts.results import (
 
 
 class TestVerdict:
-    @pytest.mark.parametrize(
-        "value", ["continue", "stop", "require-approval", "request_approval", None, "banana"]
-    )
-    def test_unsupported_verdict_is_rejected(self, value):
-        with pytest.raises(ValueError):
-            Verdict.from_string(value)
+    def test_v10_compat_mappings(self):
+        assert Verdict.from_string("continue") is Verdict.ALLOW
+        assert Verdict.from_string("stop") is Verdict.HALT
+        assert Verdict.from_string("require-approval") is Verdict.REQUIRE_APPROVAL
+        assert Verdict.from_string("request_approval") is Verdict.REQUIRE_APPROVAL
+
+    def test_none_and_unknown_default_allow(self):
+        assert Verdict.from_string(None) is Verdict.ALLOW
+        assert Verdict.from_string("banana") is Verdict.ALLOW
 
     def test_priority_order(self):
-        order = [
-            Verdict.ALLOW,
-            Verdict.CONSTRAIN,
-            Verdict.REQUIRE_APPROVAL,
-            Verdict.BLOCK,
-            Verdict.HALT,
-        ]
+        order = [Verdict.ALLOW, Verdict.CONSTRAIN, Verdict.REQUIRE_APPROVAL, Verdict.BLOCK, Verdict.HALT]
         assert [v.priority for v in order] == [1, 2, 3, 4, 5]
         assert Verdict.highest_priority([Verdict.ALLOW, Verdict.BLOCK]) is Verdict.BLOCK
         assert Verdict.highest_priority([]) is Verdict.ALLOW
@@ -93,19 +88,18 @@ class TestEvaluationResult:
         assert result.diagnostics == []
         assert result.raw == {"verdict": "allow"}
 
-    @pytest.mark.parametrize(
-        "data", [{"action": "stop"}, {}, {"verdict": "block", "action": "continue"}]
-    )
-    def test_missing_and_conflicting_verdicts_are_rejected(self, data):
-        with pytest.raises(ValueError):
-            EvaluationResult.from_dict(data)
+    def test_v10_action_fallback(self):
+        assert EvaluationResult.from_dict({"action": "stop"}).verdict is Verdict.HALT
+        assert EvaluationResult.from_dict({}).verdict is Verdict.ALLOW
+
+    def test_verdict_precedes_action_for_evaluation(self):
+        # EvaluationResult stays verdict-first; ApprovalResult is action-first.
+        result = EvaluationResult.from_dict({"verdict": "block", "action": "continue"})
+        assert result.verdict is Verdict.BLOCK
 
     def test_guardrails_key_alias(self):
         result = EvaluationResult.from_dict(
-            {
-                "verdict": "allow",
-                "guardrails": {"input_type": "activity_input", "validation_passed": True},
-            }
+            {"verdict": "allow", "guardrails": {"input_type": "activity_input"}}
         )
         assert result.guardrails is not None
         assert result.guardrails.input_type == "activity_input"
@@ -116,9 +110,11 @@ class TestEvaluationResult:
         assert EvaluationResult(verdict=Verdict.REQUIRE_APPROVAL).action == "require-approval"
         assert EvaluationResult(verdict=Verdict.BLOCK).action == "block"
 
-    def test_rejects_fallback_allow(self):
-        with pytest.raises(ValueError):
-            EvaluationResult.from_dict({"verdict": "allow", "fallback_used": True})
+    def test_fallback_allow_shape(self):
+        result = EvaluationResult.fallback_allow("network unreachable")
+        assert result.verdict is Verdict.ALLOW
+        assert result.fallback_used is True
+        assert result.reason == "network unreachable"
 
 
 class TestGuardrailsResult:

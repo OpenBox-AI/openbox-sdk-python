@@ -32,7 +32,9 @@ class TestPatchParsing:
         assert r.patch.new_input == "x"
 
     def test_valid_patch_parses_on_approval_block_action(self):
-        r = ApprovalResult.from_dict({"action": "block", "patch": {"new_input": [1, 2]}})
+        r = ApprovalResult.from_dict(
+            {"action": "block", "patch": {"new_input": [1, 2]}}
+        )
         assert r.verdict is Verdict.BLOCK
         assert isinstance(r.patch, Patch)
         assert r.patch.new_input == [1, 2]
@@ -60,7 +62,9 @@ class TestPatchParsing:
             assert r.patch is None
 
     def test_extra_key_rejected(self):
-        r = EvaluationResult.from_dict(_block(patch={"new_input": None, "x": 1}))
+        r = EvaluationResult.from_dict(
+            _block(patch={"new_input": None, "x": 1})
+        )
         assert r.patch is None
 
     def test_missing_new_input_rejected(self):
@@ -73,18 +77,42 @@ class TestPatchParsing:
             assert r.patch is None
 
     def test_numeric_safe_boundary(self):
-        assert EvaluationResult.from_dict(_block(patch={"new_input": SAFE_MAX})).patch is not None
-        assert EvaluationResult.from_dict(_block(patch={"new_input": SAFE_MAX + 1})).patch is None
+        assert (
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": SAFE_MAX})
+            ).patch
+            is not None
+        )
+        assert (
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": SAFE_MAX + 1})
+            ).patch
+            is None
+        )
 
     def test_non_finite_and_nested_unsafe_rejected(self):
-        assert EvaluationResult.from_dict(_block(patch={"new_input": float("inf")})).patch is None
-        assert EvaluationResult.from_dict(_block(patch={"new_input": float("nan")})).patch is None
         assert (
-            EvaluationResult.from_dict(_block(patch={"new_input": {"a": [SAFE_MAX + 1]}})).patch
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": float("inf")})
+            ).patch
             is None
         )
         assert (
-            EvaluationResult.from_dict(_block(patch={"new_input": {"a": [SAFE_MAX]}})).patch
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": float("nan")})
+            ).patch
+            is None
+        )
+        assert (
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": {"a": [SAFE_MAX + 1]}})
+            ).patch
+            is None
+        )
+        assert (
+            EvaluationResult.from_dict(
+                _block(patch={"new_input": {"a": [SAFE_MAX]}})
+            ).patch
             is not None
         )
 
@@ -125,7 +153,9 @@ class TestHandlePatch:
         assert d.governance_event_id == "ev-2"
 
     def test_approval_event_id_falls_back_to_id(self):
-        r = ApprovalResult.from_dict({"action": "block", "patch": {"new_input": 1}, "id": "ev-3"})
+        r = ApprovalResult.from_dict(
+            {"action": "block", "patch": {"new_input": 1}, "id": "ev-3"}
+        )
         d = handle_patch(r)
         assert d is not None
         assert d.governance_event_id == "ev-3"
@@ -133,13 +163,17 @@ class TestHandlePatch:
     def test_plain_block_returns_none(self):
         assert handle_patch(EvaluationResult.from_dict(_block())) is None
 
-    def test_non_block_verdicts_reject_patch(self):
+    def test_non_block_verdicts_return_none(self):
         for verdict in ("allow", "constrain", "require_approval", "halt"):
-            with pytest.raises(ValueError):
-                EvaluationResult.from_dict({"verdict": verdict, "patch": {"new_input": "x"}})
+            r = EvaluationResult.from_dict(
+                {"verdict": verdict, "patch": {"new_input": "x"}}
+            )
+            assert handle_patch(r) is None, verdict
 
     def test_halt_approval_returns_none_even_with_patch(self):
-        r = ApprovalResult.from_dict({"action": "halt", "patch": {"new_input": "x"}})
+        r = ApprovalResult.from_dict(
+            {"action": "halt", "patch": {"new_input": "x"}}
+        )
         assert handle_patch(r) is None
 
     def test_expired_approval_returns_none_even_if_block(self):
@@ -166,6 +200,8 @@ class TestHandlePatch:
 class TestEnforcementUnchanged:
     def test_block_still_raises_even_with_patch(self):
         # Adding patch support must NOT suppress the default block; the helper is opt-in only.
-        r = EvaluationResult.from_dict(_block(patch={"new_input": "x"}, reason="nope"))
+        r = EvaluationResult.from_dict(
+            _block(patch={"new_input": "x"}, reason="nope")
+        )
         with pytest.raises(GovernanceBlockedError):
             raise_for_verdict(r)

@@ -88,12 +88,7 @@ class FakeCore:
             return httpx.Response(200, json=self._next({"verdict": "allow"}))
         if request.url.path.endswith("/governance/approval"):
             self.approval_requests.append(json.loads(request.content))
-            return httpx.Response(
-                200,
-                json=self._next(
-                    {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"}
-                ),
-            )
+            return httpx.Response(200, json=self._next({"action": "allow"}))
         return httpx.Response(200, json={})
 
     def _next(self, default: dict[str, Any]) -> dict[str, Any]:
@@ -104,13 +99,15 @@ class FakeCore:
     @property
     def started_payloads(self) -> list[dict[str, Any]]:
         return [
-            p for p in self.payloads if p.get("spans") and p["spans"][0].get("stage") == "started"
+            p for p in self.payloads
+            if p.get("spans") and p["spans"][0].get("stage") == "started"
         ]
 
     @property
     def completed_payloads(self) -> list[dict[str, Any]]:
         return [
-            p for p in self.payloads if p.get("spans") and p["spans"][0].get("stage") == "completed"
+            p for p in self.payloads
+            if p.get("spans") and p["spans"][0].get("stage") == "completed"
         ]
 
     @property
@@ -164,7 +161,9 @@ def assert_hook_wire_shape(payload: dict[str, Any]) -> None:
         assert span.get("stage") in ("started", "completed")
         assert span.get("hook_type"), "hook spans must carry hook_type at the root"
         for field_name in _FAMILY_ROOT_FIELDS.get(span.get("hook_type", ""), ()):
-            assert field_name in span, f"missing {span.get('hook_type')} root field: {field_name}"
+            assert field_name in span, (
+                f"missing {span.get('hook_type')} root field: {field_name}"
+            )
         if span.get("stage") == "started":
             assert span["end_time"] is None
             assert span["duration_ns"] is None

@@ -120,7 +120,14 @@ class HookRuntime:
     def _fail_closed_started(self, error: Exception, span: Any) -> NoReturn:
         """Map a started-hook evaluation failure to a framework-native HALT.
 
-        A missing or unverified decision must stop the framework hook.
+        Reached only when the failure must stop the operation: the client
+        raises ``GovernanceAPIError`` solely under ``on_api_error=fail_closed``
+        (fail-open returns an allow-shaped fallback instead), and started-hook
+        ``ContractError``s always fail closed — a payload we cannot express to
+        Core must not let the operation run ungoverned. Raising the raw error
+        would leave frameworks treating it as a generic (often retryable)
+        failure; routing a HALT-shaped result through the adapter preserves
+        the non-retryable halt semantics.
         """
         halt = EvaluationResult(
             verdict=Verdict.HALT,
@@ -130,12 +137,12 @@ class HookRuntime:
         )
         self._mark_stopped(halt, span)
         self._adapter.raise_hook_blocked(halt)  # NoReturn by contract
-        raise GovernanceBlockedError(halt.verdict, halt.reason or "Blocked (adapter returned)")
+        raise GovernanceBlockedError(
+            halt.verdict, halt.reason or "Blocked (adapter returned)"
+        )
 
     def _decide_started(self, result: EvaluationResult, span: Any, *, sync: bool) -> bool:
         verdict = result.verdict
-        if verdict == Verdict.CONSTRAIN or result.fallback_used and not verdict.should_stop():
-            self._fail_closed_started(GovernanceAPIError("No verified hook enforcement"), span)
         if verdict.should_stop():
             self._mark_stopped(result, span)
             self._adapter.raise_hook_blocked(result)  # NoReturn by contract
@@ -150,8 +157,6 @@ class HookRuntime:
 
     async def _adecide_started(self, result: EvaluationResult, span: Any) -> bool:
         verdict = result.verdict
-        if verdict == Verdict.CONSTRAIN or result.fallback_used and not verdict.should_stop():
-            self._fail_closed_started(GovernanceAPIError("No verified hook enforcement"), span)
         if verdict.should_stop():
             self._mark_stopped(result, span)
             self._adapter.raise_hook_blocked(result)  # NoReturn by contract
@@ -204,7 +209,9 @@ class HookRuntime:
             return True
         self._mark_stopped(result, span)
         self._adapter.raise_hook_blocked(result)  # NoReturn by contract
-        raise GovernanceBlockedError(result.verdict, result.reason or "Blocked (adapter returned)")
+        raise GovernanceBlockedError(
+            result.verdict, result.reason or "Blocked (adapter returned)"
+        )
 
     def _mark_stopped(self, result: EvaluationResult, span: Any) -> None:
         ctx = resolve_context(self._store, span)

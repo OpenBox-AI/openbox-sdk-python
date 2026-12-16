@@ -20,7 +20,12 @@ Transport rules:
 - Signed requests send ``content=body_bytes`` — NEVER ``json=`` (client-side
   re-serialization breaks Core's body-hash verification).
 - ``httpx`` is imported lazily so this module never taints pure import paths.
-- Protected calls raise on an unavailable or malformed evaluation.
+- Fail modes apply to NETWORK errors only — contract violations raise before
+  any send (see gate.py) and are never converted to fail-open ALLOWs:
+    * fail_open (default): return allow-shaped ``EvaluationResult`` with
+      ``fallback_used=True`` (callers can tell it apart from a policy ALLOW).
+    * fail_closed: raise ``GovernanceAPIError`` (adapters map to native
+      halt/block behavior).
 - 401/403 are AUTHENTICATION failures, never network errors (proposal
   §13.6): evaluate/approval/validate/handoff/transition-preflight all raise
   an actionable typed error regardless of ``on_api_error`` — they never
@@ -30,14 +35,8 @@ Transport rules:
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
-import math
-import random
 import threading
-import time
-import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -159,16 +158,13 @@ class EvaluationClient:
     lazily on first use; call :meth:`close`/:meth:`aclose` on shutdown.
     """
 
-    # Signed operation keys, strict verdicts and bounded retries.
-    protected_evaluation_version = 1
-
     def __init__(
         self,
         api_url: str,
         api_key: str,
         *,
         timeout_seconds: float = 30.0,
-        on_api_error: str = "fail_closed",
+        on_api_error: str = "fail_open",
         identity: AgentIdentity | OktaAgentIdentity | None = None,
         okta_bootstrap_private_key: str | None = None,
         workload_private_key: str | None = None,
@@ -182,7 +178,7 @@ class EvaluationClient:
         api_url: Core base URL (no trailing slash needed).
         api_key: Bearer API key.
         timeout_seconds: Per-request timeout.
-        on_api_error: Protected calls require "fail_closed".
+        on_api_error: "fail_open" (default) or "fail_closed".
         identity: Loaded identity for signed requests — an
             ``AgentIdentity`` selects v1 OpenBox DID routes, an
             ``OktaAgentIdentity`` selects v2 Okta AI Agent routes, and
@@ -204,8 +200,10 @@ class EvaluationClient:
         transport/async_transport: Optional httpx transports (tests inject
             ``httpx.MockTransport`` here; production leaves them None).
         """
-        if on_api_error != "fail_closed":
-            raise ValueError(f"on_api_error must be 'fail_closed', got {on_api_error!r}")
+        if on_api_error not in ("fail_open", "fail_closed"):
+            raise ValueError(
+                f"on_api_error must be 'fail_open' or 'fail_closed', got {on_api_error!r}"
+            )
         if okta_bootstrap_private_key and identity is not None:
             raise OpenBoxConfigError(
                 "EvaluationClient received both okta_bootstrap_private_key and a "
@@ -215,6 +213,7 @@ class EvaluationClient:
         self._api_url = api_url.rstrip("/")
         self._api_key = api_key
         self._timeout = timeout_seconds
+        self._on_api_error = on_api_error
         self._identity = identity
         self._okta_bootstrap_private_key = okta_bootstrap_private_key
         self._workload_private_key = workload_private_key
@@ -813,107 +812,32 @@ class EvaluationClient:
 
     # ── Evaluate ──────────────────────────────────────────────────────────
 
-    def _operation(
-        self, payload: dict, key: str | None, timeout: float | None
-    ) -> tuple[str, dict, float]:
-        budget = min(30.0, self._timeout, timeout if timeout is not None else 30.0)
-        if not math.isfinite(budget) or budget <= 0:
-            raise GovernanceAPIError("Evaluation deadline exhausted")
-        end = time.monotonic() + budget
-        key = uuid.uuid4().hex if key is None else key
-        if (
-            not isinstance(key, str)
-            or not key
-            or len(key) > 200
-            or any(not 33 <= ord(c) <= 126 or c == "," for c in key)
-        ):
-            raise GovernanceAPIError("Invalid Idempotency-Key")
-        if not isinstance(payload, dict) or "idempotency_key_sha256" in payload:
-            raise GovernanceAPIError("Invalid evaluation payload")
-        # Freeze the actual JSON value before any identity I/O or retry.
-        action = json.loads(json.dumps(payload, allow_nan=False))
-        action["idempotency_key_sha256"] = hashlib.sha256(key.encode()).hexdigest()
-        return key, action, end
+    def evaluate(self, payload: dict) -> EvaluationResult:
+        """POST a governance event; parse the verdict.
 
-    @staticmethod
-    def _remaining(end: float) -> float:
-        remaining = end - time.monotonic()
-        if remaining <= 0:
-            raise GovernanceAPIError("Evaluation deadline exhausted")
-        return remaining
-
-    @staticmethod
-    def _retry_delay(response: Any, attempt: int, end: float) -> float | None:
-        if response.status_code not in (429, 503) or attempt >= 2:
-            return None
+        401/403 always raise (fails closed regardless of ``on_api_error`` —
+        an authentication failure is never a network error). Other NETWORK
+        errors never raise under fail_open — they return a
+        ``fallback_used=True`` ALLOW."""
+        url, headers, body = self._prepared(
+            "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+        )
         try:
-            refusal = response.json()
-            delay = float(response.headers["retry-after"])
-        except (ValueError, KeyError, TypeError):
-            return None
-        if not isinstance(refusal, dict) or refusal.get("retryable") is not True:
-            return None
-        delay += random.uniform(0.01, 0.1)
-        return delay if 0 <= delay < end - time.monotonic() else None
+            response = self._sync().post(url, content=body, headers=headers)
+        except Exception as e:  # network layer
+            return self._network_failure(f"Governance API unreachable: {e}")
+        return self._parse_evaluate_response(response)
 
-    def evaluate(
-        self, payload: dict, *, idempotency_key: str | None = None, timeout: float | None = None
-    ) -> EvaluationResult:
-        """Submit one protected action. Only explicit retryable refusals may repeat it."""
-        key, action, end = self._operation(payload, idempotency_key, timeout)
-        for attempt in range(3):
-            self._remaining(end)
-            url, headers, body = self._prepared(
-                "POST", EVALUATE_PATH, EVALUATE_PATH_V2, action, v3_path=EVALUATE_PATH_V3
-            )
-            headers["Idempotency-Key"] = key
-            try:
-                response = self._sync().post(
-                    url,
-                    content=body,
-                    headers=headers,
-                    timeout=self._remaining(end),
-                    follow_redirects=False,
-                )
-            except Exception as e:
-                raise GovernanceAPIError("Governance API unreachable") from e
-            self._remaining(end)
-            delay = self._retry_delay(response, attempt, end)
-            if delay is None:
-                return self._parse_evaluate_response(response)
-            time.sleep(delay)
-        raise GovernanceAPIError("Evaluation deadline exhausted")
-
-    async def aevaluate(
-        self, payload: dict, *, idempotency_key: str | None = None, timeout: float | None = None
-    ) -> EvaluationResult:
-        """Async evaluation with one budget across identity, HTTP and backoff."""
-        key, action, end = self._operation(payload, idempotency_key, timeout)
+    async def aevaluate(self, payload: dict) -> EvaluationResult:
+        """Async :meth:`evaluate`."""
+        url, headers, body = await self._aprepared(
+            "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
+        )
         try:
-            async with asyncio.timeout(self._remaining(end)):
-                for attempt in range(3):
-                    url, headers, body = await self._aprepared(
-                        "POST", EVALUATE_PATH, EVALUATE_PATH_V2, action, v3_path=EVALUATE_PATH_V3
-                    )
-                    headers["Idempotency-Key"] = key
-                    try:
-                        response = await self._async().post(
-                            url,
-                            content=body,
-                            headers=headers,
-                            timeout=self._remaining(end),
-                            follow_redirects=False,
-                        )
-                    except Exception as e:
-                        raise GovernanceAPIError("Governance API unreachable") from e
-                    self._remaining(end)
-                    delay = self._retry_delay(response, attempt, end)
-                    if delay is None:
-                        return self._parse_evaluate_response(response)
-                    await asyncio.sleep(delay)
-        except TimeoutError as exc:
-            raise GovernanceAPIError("Evaluation deadline exhausted") from exc
-        raise GovernanceAPIError("Evaluation deadline exhausted")
+            response = await self._async().post(url, content=body, headers=headers)
+        except Exception as e:
+            return self._network_failure(f"Governance API unreachable: {e}")
+        return self._parse_evaluate_response(response)
 
     def _parse_evaluate_response(self, response: Any) -> EvaluationResult:
         if response.status_code in (401, 403):
@@ -921,18 +845,23 @@ class EvaluationClient:
                 response,
                 signed=self._identity is not None or self._workload_document is not None,
             )
-        if response.status_code != 200:
-            try:
-                reason = response.json().get("reason", "refused")
-            except (ValueError, AttributeError):
-                reason = "refused"
-            raise GovernanceAPIError(
-                f"Governance API error: HTTP {response.status_code} ({reason})"
-            )
+        if response.status_code >= 400:
+            return self._network_failure(f"Governance API error: HTTP {response.status_code}")
         try:
-            return EvaluationResult.from_dict(response.json())
-        except Exception as exc:
-            raise GovernanceAPIError("Invalid governance decision") from exc
+            data = response.json()
+        except Exception as e:
+            return self._network_failure(f"Governance API returned unparseable body: {e}")
+        result = EvaluationResult.from_dict(data)
+        if result.verdict.should_stop():
+            logger.info(f"Governance blocked: {result.reason} (policy: {result.policy_id})")
+        return result
+
+    def _network_failure(self, reason: str) -> EvaluationResult:
+        """Apply the on_api_error policy to a NETWORK failure."""
+        logger.warning(reason)
+        if self._on_api_error == "fail_closed":
+            raise GovernanceAPIError(reason)
+        return EvaluationResult.fallback_allow(reason)
 
     # ── Approval polling ──────────────────────────────────────────────────
 

@@ -61,9 +61,7 @@ class TestOktaRoutesToV2:
 
         def handler(request):
             captured["path"] = request.url.path
-            return httpx.Response(
-                200, json={"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"}
-            )
+            return httpx.Response(200, json={"action": "allow"})
 
         _client(handler, identity=make_okta_identity()).poll_approval("wf", "run", "act")
         assert captured["path"] == APPROVAL_PATH_V2
@@ -189,6 +187,8 @@ class TestHandoffEmission:
             captured["path"] = request.url.path
             return httpx.Response(200, json={"id": "handoff-2"})
 
-        result = await _client(handler, identity=make_okta_identity()).aemit_handoff("target-agent")
+        result = await _client(handler, identity=make_okta_identity()).aemit_handoff(
+            "target-agent"
+        )
         assert captured["path"] == HANDOFF_PATH_V2
         assert result == {"id": "handoff-2"}

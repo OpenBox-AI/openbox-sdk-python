@@ -1,9 +1,8 @@
-"""EvaluationClient fail-closed and auth-validation tests.
+"""EvaluationClient fail-open/fail-closed and auth-validation tests.
 
 Uses httpx.MockTransport — requests never leave the process.
 """
 
-import hashlib
 
 import httpx
 import pytest
@@ -26,7 +25,7 @@ SEED_B64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="  # bytes(range(32))
 DID = "did:aip:12345678-1234-5678-1234-567812345678"
 
 
-def make_client(handler, *, on_api_error="fail_closed", identity=None) -> EvaluationClient:
+def make_client(handler, *, on_api_error="fail_open", identity=None) -> EvaluationClient:
     transport = httpx.MockTransport(handler)
     return EvaluationClient(
         "https://core.test",
@@ -45,7 +44,6 @@ class TestEvaluateSuccess:
         def handler(request: httpx.Request) -> httpx.Response:
             captured["path"] = request.url.path
             captured["body"] = request.content
-            captured["key"] = request.headers["Idempotency-Key"]
             captured["auth"] = request.headers.get("Authorization")
             return httpx.Response(200, json={"verdict": "block", "reason": "no"})
 
@@ -55,10 +53,7 @@ class TestEvaluateSuccess:
         assert result.fallback_used is False
         assert captured["path"] == EVALUATE_PATH
         # compact separators, single serialization pass, insertion order kept
-        digest = hashlib.sha256(captured["key"].encode()).hexdigest()
-        assert (
-            captured["body"] == ('{"b":1,"a":2,"idempotency_key_sha256":"' + digest + '"}').encode()
-        )
+        assert captured["body"] == b'{"b":1,"a":2}'
         assert captured["auth"] == "Bearer obx_test_abc"
 
     async def test_async_parses_result(self):
@@ -82,38 +77,36 @@ class TestEvaluateSuccess:
         assert captured["headers"]["x-openbox-agent-timestamp"].endswith("+00:00")
 
 
-class TestDefaultPolicy:
-    def test_open_mode_rejected(self):
-        with pytest.raises(ValueError):
-            make_client(None, on_api_error="fail_open")
-
-    def test_network_error_stops(self):
+class TestFailOpen:
+    def test_network_error_returns_fallback_allow(self):
         def handler(request):
             raise httpx.ConnectError("boom")
 
-        with pytest.raises(GovernanceAPIError):
-            make_client(handler).evaluate({"x": 1})
+        result = make_client(handler).evaluate({"x": 1})
+        assert result.verdict is Verdict.ALLOW
+        assert result.fallback_used is True
+        assert "unreachable" in result.reason
 
-    def test_http_500_stops(self):
+    def test_http_500_returns_fallback_allow(self):
         def handler(request):
             return httpx.Response(500)
 
-        with pytest.raises(GovernanceAPIError):
-            make_client(handler).evaluate({"x": 1})
+        result = make_client(handler).evaluate({"x": 1})
+        assert result.fallback_used is True
 
-    def test_unparseable_body_stops(self):
+    def test_unparseable_body_returns_fallback_allow(self):
         def handler(request):
             return httpx.Response(200, content=b"<html>not json</html>")
 
-        with pytest.raises(GovernanceAPIError):
-            make_client(handler).evaluate({"x": 1})
+        result = make_client(handler).evaluate({"x": 1})
+        assert result.fallback_used is True
 
-    async def test_async_network_error_stops(self):
+    async def test_async_network_error_fallback(self):
         def handler(request):
             raise httpx.ConnectError("boom")
 
-        with pytest.raises(GovernanceAPIError):
-            await make_client(handler).aevaluate({"x": 1})
+        result = await make_client(handler).aevaluate({"x": 1})
+        assert result.fallback_used is True
 
 
 class TestFailClosed:
@@ -184,7 +177,7 @@ class TestAuthValidate:
 
 class TestClose:
     def test_close_idempotent(self):
-        client = make_client(lambda r: httpx.Response(200, json={"verdict": "allow"}))
+        client = make_client(lambda r: httpx.Response(200, json={}))
         client.evaluate({"x": 1})
         client.close()
         client.close()
