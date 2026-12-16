@@ -11,11 +11,10 @@ from identity_fixtures import make_okta_identity
 
 from openbox_core.approvals import ApprovalPoller
 from openbox_core.client import EvaluationClient
-from openbox_core.contracts.results import Verdict
 from openbox_core.errors import GovernanceAPIError, OpenBoxAuthError, OpenBoxSigningError
 
 
-def _client(handler, *, on_api_error="fail_open", identity=None) -> EvaluationClient:
+def _client(handler, *, on_api_error="fail_closed", identity=None) -> EvaluationClient:
     transport = httpx.MockTransport(handler)
     return EvaluationClient(
         "https://core.test",
@@ -28,7 +27,7 @@ def _client(handler, *, on_api_error="fail_open", identity=None) -> EvaluationCl
 
 
 @pytest.mark.parametrize("status", [401, 403])
-@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize("on_api_error", ["fail_closed"])
 class TestEvaluateNeverFallsOpenOnAuthFailure:
     def test_plain_api_key_raises(self, status, on_api_error):
         def handler(request):
@@ -54,17 +53,13 @@ class TestEvaluateNeverFallsOpenOnAuthFailure:
             await _client(handler, on_api_error=on_api_error).aevaluate({"x": 1})
 
 
-class TestEvaluateStillRespectsOnApiErrorForNonAuthFailures:
-    """Regression: only AUTH failures fail closed unconditionally — a 5xx or
-    network error still respects on_api_error exactly as before this phase."""
-
-    def test_500_still_fallback_allows_under_fail_open(self):
+class TestNonAuthFailures:
+    def test_500_raises_by_default(self):
         def handler(request):
             return httpx.Response(500)
 
-        result = _client(handler).evaluate({"x": 1})
-        assert result.verdict is Verdict.ALLOW
-        assert result.fallback_used is True
+        with pytest.raises(GovernanceAPIError):
+            _client(handler).evaluate({"x": 1})
 
     def test_500_still_raises_governance_api_error_under_fail_closed(self):
         def handler(request):
@@ -73,12 +68,12 @@ class TestEvaluateStillRespectsOnApiErrorForNonAuthFailures:
         with pytest.raises(GovernanceAPIError):
             _client(handler, on_api_error="fail_closed").evaluate({"x": 1})
 
-    def test_network_error_still_fallback_allows_under_fail_open(self):
+    def test_network_error_raises_by_default(self):
         def handler(request):
             raise httpx.ConnectError("boom")
 
-        result = _client(handler).evaluate({"x": 1})
-        assert result.fallback_used is True
+        with pytest.raises(GovernanceAPIError):
+            _client(handler).evaluate({"x": 1})
 
 
 @pytest.mark.parametrize("status", [401, 403])

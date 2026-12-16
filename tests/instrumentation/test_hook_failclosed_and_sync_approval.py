@@ -74,17 +74,13 @@ class TestStartedFailClosed:
             CONFORMANCE_CONTEXT.workflow_id, CONFORMANCE_CONTEXT.activity_id
         )
 
-    def test_fail_open_api_error_proceeds(self):
-        adapter, store = RecordingHookAdapter(), ContextStore()
-        hooks = HookRuntime(_runtime(_down_client("fail_open"), adapter, store))
-        span = _bound_span(store)
+    def test_fail_open_configuration_is_rejected(self):
+        with pytest.raises(ValueError):
+            _down_client("fail_open")
 
-        assert hooks.preflight(span, hook_type=HookType.HTTP_REQUEST, fields=HTTP_FIELDS) is True
-        assert adapter.hook_blocked == []
-
-    def test_contract_error_fails_closed_even_when_fail_open(self, monkeypatch):
+    def test_contract_error_fails_closed(self, monkeypatch):
         adapter, store = RecordingHookAdapter(), ContextStore()
-        hooks = HookRuntime(_runtime(_down_client("fail_open"), adapter, store))
+        hooks = HookRuntime(_runtime(_down_client("fail_closed"), adapter, store))
         span = _bound_span(store)
         monkeypatch.setattr(
             hooks._gate,
@@ -126,7 +122,13 @@ class _RetryStyleAdapter(RecordingHookAdapter):
 class TestSyncApprovalAdapterSeam:
     def _hooks(self, adapter):
         store = ContextStore()
-        fake = FakeCore({"verdict": "require_approval", "approval_id": "appr-1"})
+        fake = FakeCore(
+            {
+                "verdict": "require_approval",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+                "approval_id": "appr-1",
+            }
+        )
         runtime = OpenBoxRuntime(
             OpenBoxConfig(api_url="https://core.test", api_key="obx_test_conformance"),
             adapter,
@@ -162,7 +164,9 @@ class TestSyncApprovalAdapterSeam:
     def test_without_seam_core_poller_still_drives(self):
         adapter = RecordingHookAdapter()  # no handle_approval_sync
         hooks, store, fake = self._hooks(adapter)
-        fake.queue.append({"action": "allow"})  # poller decision
+        fake.queue.append(
+            {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"}
+        )  # poller decision
         span = _bound_span(store)
 
         assert hooks.preflight(span, hook_type=HookType.HTTP_REQUEST, fields=HTTP_FIELDS) is True

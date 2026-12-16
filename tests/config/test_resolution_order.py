@@ -52,7 +52,7 @@ class TestResolutionOrder:
     def test_defaults_apply_last(self):
         config = OpenBoxConfig.resolve(environ={}, **VALID)
         assert config.timeout_seconds == 30.0
-        assert config.on_api_error == "fail_open"
+        assert config.on_api_error == "fail_closed"
         assert config.instrumentation.http_enabled is True
         assert config.instrumentation.llm_enabled is False
         assert config.gate.skip_activity_types == {"send_governance_event"}
@@ -91,11 +91,15 @@ class TestValidation:
 
     def test_partial_identity_rejected_both_or_neither(self):
         with pytest.raises(OpenBoxConfigError, match="together"):
-            OpenBoxConfig.resolve(environ={}, **VALID, agent_did="did:aip:12345678-1234-5678-1234-567812345678")
+            OpenBoxConfig.resolve(
+                environ={}, **VALID, agent_did="did:aip:12345678-1234-5678-1234-567812345678"
+            )
 
     def test_invalid_did_rejected(self):
         with pytest.raises(OpenBoxConfigError, match="DID"):
-            OpenBoxConfig.resolve(environ={}, **VALID, agent_did="did:wrong:x", agent_private_key="AAAA")
+            OpenBoxConfig.resolve(
+                environ={}, **VALID, agent_did="did:wrong:x", agent_private_key="AAAA"
+            )
 
     def test_on_api_error_validated(self):
         with pytest.raises(OpenBoxConfigError, match="on_api_error"):

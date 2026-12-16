@@ -1,8 +1,7 @@
 """Result contracts — Verdict, GuardrailsResult, EvaluationResult, ApprovalResult.
 
-Pure, import-safe module: no network, crypto, OTel, logging, wall-clock, or
-random. Strict dataclass constructors AND loose ``from_dict()`` parsers are
-both public so callers can work with typed values or raw backend dicts.
+Approval windows are checked against the current UTC time. Evaluation verdicts
+are strict and poll responses use the separate action field.
 
 Parsing preserves ``raw`` so nothing the backend sent is ever lost, and stays
 tolerant of unknown keys (field-shape drift from Core must not crash SDKs).
@@ -12,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -26,6 +26,16 @@ __all__ = [
 ]
 
 
+def _live_window(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        deadline = datetime.fromisoformat(value)
+        return deadline.tzinfo is not None and deadline > datetime.now(UTC)
+    except ValueError:
+        return False
+
+
 class Verdict(str, Enum):
     """5-tier graduated response. Priority: HALT > BLOCK > REQUIRE_APPROVAL > CONSTRAIN > ALLOW."""
 
@@ -37,20 +47,9 @@ class Verdict(str, Enum):
 
     @classmethod
     def from_string(cls, value: str | None) -> Verdict:
-        """Parse with v1.0 compat: 'continue'→ALLOW, 'stop'→HALT, 'require-approval'→REQUIRE_APPROVAL."""
-        if value is None:
-            return cls.ALLOW
-        normalized = value.lower().replace("-", "_")
-        if normalized == "continue":
-            return cls.ALLOW
-        if normalized == "stop":
-            return cls.HALT
-        if normalized in ("require_approval", "request_approval"):
-            return cls.REQUIRE_APPROVAL
-        try:
-            return cls(normalized)
-        except ValueError:
-            return cls.ALLOW
+        if not isinstance(value, str):
+            raise ValueError("Missing governance verdict")
+        return cls(value)
 
     @property
     def priority(self) -> int:
@@ -211,7 +210,7 @@ class EvaluationResult:
     trust_tier: str | None = None
     alignment_score: float | None = None
     behavioral_violations: list[str] | None = None
-    constraints: list[dict[str, Any]] | None = None
+    constraints: list[str | dict[str, Any]] | None = None
     fallback_used: bool = False  # True when fail-open produced this result
     diagnostics: list[Any] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
@@ -235,19 +234,40 @@ class EvaluationResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EvaluationResult:
-        """Parse a governance response dict (v1.0 and v1.1 compatible).
-
-        Verdict-first with v1.0 ``action`` fallback — the approval
-        *action-precedence* change applies to :class:`ApprovalResult` only.
-        Unknown keys are preserved in ``raw``, never an error.
-        """
+        """Only the explicit evaluation verdict can authorize an action."""
+        if not isinstance(data, dict):
+            raise ValueError("Expected a decision object")
+        verdict = Verdict.from_string(data.get("verdict"))
+        if "action" in data and data["action"] != verdict.value:
+            raise ValueError("Conflicting governance decision")
+        if verdict != Verdict.BLOCK and "patch" in data:
+            raise ValueError("Patch on a non-blocking result")
+        if not verdict.should_stop():
+            if (
+                data.get("fallback_used", False) is not False
+                or data.get("expired", False) is not False
+            ):
+                raise ValueError("Unverified governance decision")
+            if verdict == Verdict.REQUIRE_APPROVAL and not _live_window(
+                data.get("approval_expiration_time")
+            ):
+                raise ValueError("Missing or expired approval window")
+            if verdict == Verdict.CONSTRAIN:
+                if data.get("constraints") != ["run_in_sandbox"]:
+                    raise ValueError("Unsupported constraints")
+            elif data.get("constraints") not in (None, []):
+                raise ValueError("Unexpected constraints")
+            for name in ("guardrails_result", "guardrails"):
+                guard = data.get(name)
+                if guard is not None and (
+                    not isinstance(guard, dict) or guard.get("validation_passed") is not True
+                ):
+                    raise ValueError("Unverified guardrails result")
         guardrails = None
         if data.get("guardrails_result"):
             guardrails = GuardrailsResult.from_dict(data["guardrails_result"])
         elif data.get("guardrails"):
             guardrails = GuardrailsResult.from_dict(data["guardrails"])
-
-        verdict = Verdict.from_string(data.get("verdict") or data.get("action", "continue"))
 
         return cls(
             verdict=verdict,
@@ -269,28 +289,10 @@ class EvaluationResult:
             patch=_parse_patch(data),
         )
 
-    @classmethod
-    def fallback_allow(cls, reason: str) -> EvaluationResult:
-        """Allow-shaped result for fail-open network-error paths.
-
-        ``fallback_used=True`` marks it as a fallback so callers can tell a
-        policy ALLOW from an unreachable-Core ALLOW. A network error must never
-        silently flip BLOCK→ALLOW without this marker.
-        """
-        return cls(verdict=Verdict.ALLOW, reason=reason, fallback_used=True)
-
 
 @dataclass
 class ApprovalResult:
-    """Normalized HITL approval-poll response.
-
-    Decision-source precedence: **``action`` wins over ``verdict``** when both
-    are present.
-
-    When NEITHER field is present, ``verdict`` is ``None`` (pending-unknown) —
-    never auto-ALLOW. Expired approvals block unless the backend explicitly
-    returned an allow-shaped verdict/action.
-    """
+    """The approval endpoint authorizes only an explicit live action."""
 
     verdict: Verdict | None = None
     action: str | None = None
@@ -301,41 +303,30 @@ class ApprovalResult:
     raw: dict[str, Any] = field(default_factory=dict)
     patch: Patch | None = None  # Present only on an admin-patch BLOCK
 
-    # Known decision vocabulary for approvals (current values + accepted aliases).
-    # Anything OUTSIDE this set parses to None (pending) — the evaluate-path
-    # leniency of Verdict.from_string (unknown -> ALLOW) is too loose at the
-    # human-approval trust boundary and is not used here.
-    _DECISION_VOCABULARY = frozenset(
-        {
-            "allow",
-            "constrain",
-            "require_approval",
-            "request_approval",
-            "block",
-            "halt",
-            "continue",
-            "stop",
-        }
-    )
-
-    @staticmethod
-    def _parse_decision(value: Any) -> Verdict | None:
-        """Strict, fail-safe decision parsing: empty/unknown -> None (pending)."""
-        if not isinstance(value, str) or not value.strip():
-            return None
-        normalized = value.strip().lower().replace("-", "_")
-        if normalized not in ApprovalResult._DECISION_VOCABULARY:
-            return None
-        return Verdict.from_string(normalized)
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ApprovalResult:
         action = data.get("action")
-        # Empty/whitespace action is absent; it must not shadow ``verdict``.
-        if not isinstance(action, str) or not action.strip():
-            action = None
-        verdict_source = action if action is not None else data.get("verdict")
-        verdict = cls._parse_decision(verdict_source)
+        try:
+            verdict = Verdict.from_string(action)
+        except ValueError:
+            verdict = None
+        expiry = data.get("approval_expiration_time")
+        expired = data.get("expired", False) is not False or (
+            expiry is not None and not _live_window(expiry)
+        )
+        if ("verdict" in data and (not isinstance(action, str) or data["verdict"] != action)) or (
+            verdict == Verdict.ALLOW
+            and (
+                expired
+                or not _live_window(expiry)
+                or "patch" in data
+                or data.get("constraints") not in (None, [])
+                or data.get("fallback_used", False) is not False
+                or any(data.get(name) is not None for name in ("guardrails", "guardrails_result"))
+            )
+        ):
+            verdict = Verdict.BLOCK
+            action = "block"
         return cls(
             verdict=verdict,
             action=action,
@@ -343,7 +334,7 @@ class ApprovalResult:
             # Normalize ``id`` → ``approval_id``.
             approval_id=data.get("approval_id") or data.get("id"),
             approval_expiration_time=data.get("approval_expiration_time"),
-            expired=bool(data.get("expired", False)),
+            expired=expired,
             raw=dict(data),
             patch=_parse_patch(data),
         )
@@ -351,16 +342,16 @@ class ApprovalResult:
     @property
     def allow_shaped(self) -> bool:
         """True when the backend explicitly returned an allow verdict/action."""
-        return self.verdict == Verdict.ALLOW
+        return not self.expired and self.verdict == Verdict.ALLOW
 
     def is_blocking(self) -> bool:
         """True when this response must stop the operation.
 
-        Expired approvals are blocking unless explicitly allow-shaped; an
+        Expired approvals are blocking. An
         explicit BLOCK/HALT verdict is blocking regardless of expiry.
         """
         if self.expired:
-            return not self.allow_shaped
+            return True
         return self.verdict is not None and self.verdict.should_stop()
 
     def is_pending(self) -> bool:

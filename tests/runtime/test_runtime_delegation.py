@@ -12,9 +12,9 @@ from openbox_core.contracts.events import workflow_started
 from openbox_core.contracts.results import ApprovalResult, EvaluationResult, Verdict
 from openbox_core.errors import (
     ApprovalRejectedError,
+    GovernanceAPIError,
     GovernanceBlockedError,
     GovernanceHaltError,
-    GuardrailsValidationError,
 )
 from openbox_core.runtime import OpenBoxRuntime
 
@@ -56,7 +56,9 @@ class _IdRecordingClient:
 
     async def apoll_approval(self, workflow_id, run_id, activity_id):
         self._seen.append((workflow_id, run_id, activity_id))
-        return ApprovalResult.from_dict({"action": "allow"})
+        return ApprovalResult.from_dict(
+            {"action": "allow", "approval_expiration_time": "2099-01-01T00:00:00Z"}
+        )
 
 
 class _ContextRecordingAdapter(RecordingAdapter):
@@ -107,12 +109,19 @@ class TestLifecycleDelegation:
             "guardrails_result": {"validation_passed": False, "reasons": [{"reason": "pii"}]},
         }
         runtime = make_runtime(response, RecordingAdapter())
-        with pytest.raises(GuardrailsValidationError, match="pii"):
+        with pytest.raises(GovernanceAPIError, match="Invalid governance decision"):
             runtime.evaluate_lifecycle(workflow_started(**WF))
 
     async def test_require_approval_drives_adapter_async(self):
         adapter = RecordingAdapter()
-        runtime = make_runtime({"verdict": "require_approval", "approval_id": "app-1"}, adapter)
+        runtime = make_runtime(
+            {
+                "verdict": "require_approval",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+                "approval_id": "app-1",
+            },
+            adapter,
+        )
         result = await runtime.aevaluate_lifecycle(workflow_started(**WF))
         assert result.verdict is Verdict.REQUIRE_APPROVAL
         assert len(adapter.approvals) == 1
@@ -122,7 +131,14 @@ class TestLifecycleDelegation:
         # Core's evaluate response never echoes them, so the runtime must supply
         # them from the originating event.
         adapter = _ContextRecordingAdapter()
-        runtime = make_runtime({"verdict": "require_approval", "approval_id": "app-1"}, adapter)
+        runtime = make_runtime(
+            {
+                "verdict": "require_approval",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+                "approval_id": "app-1",
+            },
+            adapter,
+        )
         await runtime.aevaluate_lifecycle(workflow_started(**WF))
         ctx = adapter.approval_contexts[0]
         assert ctx is not None
@@ -130,7 +146,10 @@ class TestLifecycleDelegation:
 
     def test_sync_require_approval_returned_to_caller(self):
         adapter = RecordingAdapter()
-        runtime = make_runtime({"verdict": "require_approval"}, adapter)
+        runtime = make_runtime(
+            {"verdict": "require_approval", "approval_expiration_time": "2099-01-01T00:00:00Z"},
+            adapter,
+        )
         result = runtime.evaluate_lifecycle(workflow_started(**WF))
         assert result.verdict is Verdict.REQUIRE_APPROVAL
         assert adapter.approvals == []  # sync path never drives async approval

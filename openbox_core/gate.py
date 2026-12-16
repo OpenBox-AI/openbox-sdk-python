@@ -3,8 +3,7 @@
 The gate is ALWAYS STRICT for OpenBox event contracts and runtime invariants:
 malformed contracts raise ``ContractError`` BEFORE any network send. There is
 deliberately NO ``mode``/``OBSERVE``/``SANITIZE``/``STRICT`` toggle anywhere in
-this API — fail-open policy applies only to network errors inside the client,
-never to contract violations.
+this API. Contract violations and network failures both stop execution.
 
 Paths:
 - ``evaluate``/``aevaluate``   — lifecycle events (no spans); the gate
@@ -168,15 +167,14 @@ def raise_for_verdict(result: EvaluationResult) -> EvaluationResult | None:
 
     HALT > BLOCK > guardrails-fail > REQUIRE_APPROVAL > CONSTRAIN > ALLOW.
 
-    Raises the core error types for stop-shaped results; returns the result
-    for REQUIRE_APPROVAL (caller drives approval) and for ALLOW/CONSTRAIN
-    (caller proceeds). Framework adapters typically translate these into
-    native errors instead of calling this helper.
+    Returns ALLOW or a request for the caller to obtain approval. This generic
+    gate cannot apply constraints, so it rejects CONSTRAIN along with other
+    blocking or unverified decisions.
     """
     verdict = result.verdict
     if verdict == Verdict.HALT:
         raise GovernanceHaltError(result.reason or "Halted by governance policy")
-    if verdict == Verdict.BLOCK:
+    if verdict in (Verdict.BLOCK, Verdict.CONSTRAIN) or result.fallback_used:
         raise GovernanceBlockedError(verdict, result.reason or "Blocked by governance policy")
     # Guardrails failure outranks approval so it is never swallowed by a HITL flow.
     if result.guardrails and not result.guardrails.validation_passed:

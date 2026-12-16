@@ -37,7 +37,10 @@ class TestHttpCases:
     def test_http_started_block_request_not_sent(self, server):
         fake_core = FakeCore({"verdict": "block", "reason": "policy"})
         store = ContextStore()
-        with installed_conformance_runtime(fake_core, store=store), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store),
+            bound_conformance_activity(store),
+        ):
             before = server.hits
             with pytest.raises(GovernanceBlockedError):
                 requests.get(server.url, timeout=5)
@@ -47,7 +50,10 @@ class TestHttpCases:
     def test_http_started_halt_not_sent_and_halt_shaped_error(self, server):
         fake_core = FakeCore({"verdict": "halt", "reason": "emergency"})
         adapter, store = RecordingHookAdapter(), ContextStore()
-        with installed_conformance_runtime(fake_core, adapter, store), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, adapter, store),
+            bound_conformance_activity(store),
+        ):
             before = server.hits
             with pytest.raises(GovernanceHaltError):  # halt-SHAPED error
                 requests.get(server.url, timeout=5)
@@ -57,11 +63,18 @@ class TestHttpCases:
 
     def test_http_require_approval_rejected_not_sent(self, server):
         fake_core = FakeCore(
-            {"verdict": "require_approval", "approval_id": "app-1"},
+            {
+                "verdict": "require_approval",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+                "approval_id": "app-1",
+            },
             {"action": "block", "reason": "human rejected"},  # approval poll
         )
         store = ContextStore()
-        with installed_conformance_runtime(fake_core, store=store) as runtime, bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store) as runtime,
+            bound_conformance_activity(store),
+        ):
             runtime.config.hitl.poll_interval_ms = 0
             before = server.hits
             with pytest.raises(GovernanceBlockedError):
@@ -70,12 +83,22 @@ class TestHttpCases:
 
     def test_http_require_approval_allowed_sent_after_approval(self, server):
         fake_core = FakeCore(
-            {"verdict": "require_approval", "approval_id": "app-1"},
-            {"action": "allow"},        # approval poll grants
-            {"verdict": "allow"},       # completed telemetry
+            {
+                "verdict": "require_approval",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+                "approval_id": "app-1",
+            },
+            {
+                "action": "allow",
+                "approval_expiration_time": "2099-01-01T00:00:00Z",
+            },  # approval poll grants
+            {"verdict": "allow"},  # completed telemetry
         )
         store = ContextStore()
-        with installed_conformance_runtime(fake_core, store=store) as runtime, bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store) as runtime,
+            bound_conformance_activity(store),
+        ):
             runtime.config.hitl.poll_interval_ms = 0
             before = server.hits
             response = requests.get(server.url, timeout=5)
@@ -93,7 +116,10 @@ class TestDbFileFunctionCases:
         fake_core = FakeCore({"verdict": "block", "reason": "no db"})
         store = ContextStore()
         try:
-            with installed_conformance_runtime(fake_core, store=store), bound_conformance_activity(store):
+            with (
+                installed_conformance_runtime(fake_core, store=store),
+                bound_conformance_activity(store),
+            ):
                 with engine.connect() as conn:
                     with pytest.raises(GovernanceBlockedError):
                         conn.execute(text("SELECT 1"))
@@ -105,7 +131,10 @@ class TestDbFileFunctionCases:
         fake_core = FakeCore({"verdict": "block", "reason": "no files"})
         store = ContextStore()
         blocked_path = tmp_path / "never.txt"
-        with installed_conformance_runtime(fake_core, store=store, file_enabled=True), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store, file_enabled=True),
+            bound_conformance_activity(store),
+        ):
             with pytest.raises(GovernanceBlockedError):
                 open(blocked_path, "w")
         assert not blocked_path.exists()
@@ -119,14 +148,17 @@ class TestDbFileFunctionCases:
         def wrapped():
             calls.append(1)
 
-        with installed_conformance_runtime(fake_core, store=store), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store),
+            bound_conformance_activity(store),
+        ):
             with pytest.raises(GovernanceBlockedError):
                 wrapped()
         assert calls == []
 
     def test_completed_block_marks_future_blocked_op_already_ran(self):
         fake_core = FakeCore(
-            {"verdict": "allow"},                        # started: proceed
+            {"verdict": "allow"},  # started: proceed
             {"verdict": "block", "reason": "post-hoc"},  # completed: block future
         )
         adapter, store = RecordingHookAdapter(), ContextStore()
@@ -137,7 +169,10 @@ class TestDbFileFunctionCases:
             calls.append(1)
             return "ran"
 
-        with installed_conformance_runtime(fake_core, adapter, store), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, adapter, store),
+            bound_conformance_activity(store),
+        ):
             assert wrapped() == "ran"  # op already ran; NOT undone, NO raise
         assert calls == [1]
         assert adapter.completed_results[-1].verdict.value == "block"
@@ -196,7 +231,10 @@ class TestWireShapeReasserted:
     def test_started_and_completed_wire_shape(self, server):
         fake_core = FakeCore({"verdict": "allow"}, {"verdict": "allow"})
         store = ContextStore()
-        with installed_conformance_runtime(fake_core, store=store), bound_conformance_activity(store):
+        with (
+            installed_conformance_runtime(fake_core, store=store),
+            bound_conformance_activity(store),
+        ):
             requests.get(server.url, timeout=5)
         for payload in fake_core.payloads:
             assert_hook_wire_shape(payload)
