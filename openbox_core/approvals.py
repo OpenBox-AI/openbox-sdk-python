@@ -9,7 +9,8 @@ Terminal semantics:
 - allow-shaped        -> return the ApprovalResult (approved)
 - blocking / expired  -> return the ApprovalResult (caller inspects
   ``is_blocking()``/``expired``; adapters translate to native errors)
-- budget exhausted    -> raise ApprovalTimeoutError (client-side condition)
+- budget exhausted    -> raise ApprovalTimeoutError (client-side condition);
+  an answer that arrives after the budget is not accepted, whatever it says
 - poll failure (None) -> still pending; keep polling
 """
 
@@ -31,7 +32,8 @@ class ApprovalPoller:
     Args:
         client: The EvaluationClient to poll through.
         poll_interval_seconds: Base delay between polls.
-        max_wait_seconds: Total budget; ``None`` polls indefinitely.
+        max_wait_seconds: Total budget; ``None`` polls indefinitely. No
+            decision is accepted after it (``0`` accepts none).
         backoff_multiplier: Interval growth per attempt (1.0 = constant).
         max_interval_seconds: Interval ceiling when backing off.
     """
@@ -60,8 +62,16 @@ class ApprovalPoller:
     def _next_interval(self, attempt: int) -> float:
         return min(self._interval * (self._backoff**attempt), self._max_interval)
 
-    def _timed_out(self, started_at: float) -> bool:
-        return self._max_wait is not None and (time.monotonic() - started_at) >= self._max_wait
+    def _check_budget(self, started_at: float) -> None:
+        if self._max_wait is not None and time.monotonic() - started_at >= self._max_wait:
+            raise ApprovalTimeoutError(int(self._max_wait * 1000))
+
+    def _pause_seconds(self, attempt: int, started_at: float) -> float:
+        """Delay until the next poll, never past the end of the budget."""
+        interval = self._next_interval(attempt)
+        if self._max_wait is None:
+            return interval
+        return min(interval, max(0.0, started_at + self._max_wait - time.monotonic()))
 
     @staticmethod
     def _is_terminal(result: ApprovalResult | None) -> bool:
@@ -75,15 +85,16 @@ class ApprovalPoller:
         attempt = 0
         consecutive_failures = 0
         while True:
+            self._check_budget(started_at)
             result = self._client.poll_approval(workflow_id, run_id, activity_id)
+            # Again before the answer counts: a late approval must not run the operation.
+            self._check_budget(started_at)
             if self._is_terminal(result):
                 return result  # type: ignore[return-value]
             consecutive_failures = consecutive_failures + 1 if result is None else 0
             if consecutive_failures >= self._max_consecutive_failures:
                 raise ApprovalTimeoutError()
-            if self._timed_out(started_at):
-                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
-            time.sleep(self._next_interval(attempt))
+            time.sleep(self._pause_seconds(attempt, started_at))
             attempt += 1
 
     async def await_decision(
@@ -94,13 +105,14 @@ class ApprovalPoller:
         attempt = 0
         consecutive_failures = 0
         while True:
+            self._check_budget(started_at)
             result = await self._client.apoll_approval(workflow_id, run_id, activity_id)
+            # Again before the answer counts: a late approval must not run the operation.
+            self._check_budget(started_at)
             if self._is_terminal(result):
                 return result  # type: ignore[return-value]
             consecutive_failures = consecutive_failures + 1 if result is None else 0
             if consecutive_failures >= self._max_consecutive_failures:
                 raise ApprovalTimeoutError()
-            if self._timed_out(started_at):
-                raise ApprovalTimeoutError(int(self._max_wait * 1000))  # type: ignore[arg-type]
-            await asyncio.sleep(self._next_interval(attempt))
+            await asyncio.sleep(self._pause_seconds(attempt, started_at))
             attempt += 1

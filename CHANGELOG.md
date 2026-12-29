@@ -81,6 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LangGraph 1.2.0's catch-all turns into a fail-open. It is now the same
   malformed-response BLOCK as a missing verdict, in every mode, logged at
   ERROR — even when the verdict is `allow`.
+- **An approval that arrives after `max_wait` is not accepted (PROD-926).**
+  `ApprovalPoller` read the answer before checking the budget, so an approval
+  that came back late still ran the operation. It now raises
+  `ApprovalTimeoutError`, sync and async, and no longer sleeps past the budget;
+  `max_wait_seconds=0` accepts no decision.
 - **An approved Core REQUIRE_APPROVAL runs.** `CoreAdapter.handle_approval` and
   the sync hook fallback rejected every REQUIRE_APPROVAL with no
   `approval_id`, before polling — and Core never sends one — so HITL through
