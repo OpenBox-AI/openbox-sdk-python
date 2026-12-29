@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that came back late still ran the operation. It now raises
   `ApprovalTimeoutError`, sync and async, and no longer sleeps past the budget;
   `max_wait_seconds=0` accepts no decision.
+- **`HitlConfig(max_wait_ms=0)` does not wait (PROD-926).** Synchronous hooks
+  read 0 as "no limit" and could hold the calling thread forever; the operation
+  now fails at once with `ApprovalTimeoutError`. `None` still waits without limit.
 - **An approved Core REQUIRE_APPROVAL runs.** `CoreAdapter.handle_approval` and
   the sync hook fallback rejected every REQUIRE_APPROVAL with no
   `approval_id`, before polling — and Core never sends one — so HITL through

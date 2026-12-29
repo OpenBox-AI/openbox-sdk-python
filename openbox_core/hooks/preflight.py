@@ -58,7 +58,9 @@ class HookRuntime:
             self._sync_poller = ApprovalPoller(
                 runtime.client,
                 poll_interval_seconds=hitl.poll_interval_ms / 1000.0,
-                max_wait_seconds=(hitl.max_wait_ms / 1000.0) if hitl.max_wait_ms else None,
+                max_wait_seconds=(
+                    None if hitl.max_wait_ms is None else hitl.max_wait_ms / 1000.0
+                ),
             )
 
     # ── Preflight (started stage) ─────────────────────────────────────────

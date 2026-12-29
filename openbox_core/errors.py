@@ -492,7 +492,7 @@ class ApprovalTimeoutError(OpenBoxError):
         self.max_wait_ms = max_wait_ms
         msg = (
             f"Approval polling timed out after {max_wait_ms}ms"
-            if max_wait_ms
+            if max_wait_ms is not None
             else "Approval polling timed out"
         )
         super().__init__(msg)
