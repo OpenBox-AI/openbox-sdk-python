@@ -226,7 +226,9 @@ class EvaluationResult:
     alignment_score: float | None = None
     behavioral_violations: list[str] | None = None
     constraints: list[dict[str, Any]] | None = None
-    fallback_used: bool = False  # True when fail-open produced this result
+    # True when the SDK's fail-open produced this result, or when Core says one of
+    # its own checks fell back (any verdict, BLOCK included).
+    fallback_used: bool = False
     diagnostics: list[Any] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
     patch: Patch | None = None  # Optional BLOCK remediation hint; None = absent

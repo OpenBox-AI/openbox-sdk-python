@@ -58,7 +58,9 @@ Transport rules:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import json
 import logging
 import threading
 import time
@@ -70,6 +72,7 @@ from urllib.parse import urlencode
 
 from .contracts.results import ApprovalResult, EvaluationResult, Verdict, parse_wire_verdict
 from .errors import (
+    REFUSAL_STATUS_CODES,
     GovernanceAPIError,
     OpenBoxAuthError,
     OpenBoxConfigError,
@@ -193,8 +196,6 @@ def check_expiration(data: dict) -> dict:
 
 def _extract_reason_code(body: bytes | None) -> str | None:
     """Machine reason code from Core's JSON error body, if present."""
-    import json
-
     if not body:
         return None
     try:
@@ -273,46 +274,69 @@ def _deadline(timeout: Any, budget_seconds: Any = _BUDGET_FROM_TIMEOUT) -> float
     return None if budget is None else time.monotonic() + budget
 
 
-def _undecodable(response: Any, error: Exception) -> Any:
-    """``response`` with its body replaced by a note, for a body that could
-    not be decoded (say a gzip header over bytes that are not gzip). The
-    status still classifies it: a 2xx becomes a malformed verdict (BLOCK in
-    every mode), a 5xx an outage, a 401/402/403 a refusal. Before, the
-    ``DecodingError`` was read as "unreachable" and failed open."""
+def _status_only(response: Any, error: Exception) -> Any | None:
+    """``response`` with its unreadable body replaced by a note, when the
+    status alone is enough to classify it; None when ``error`` must be raised.
+
+    - A 401/402/403 is a refusal whatever happens to its body: read as
+      "unreachable", a dropped connection would turn it into a fail-open.
+    - A body that arrived but cannot be decoded (say a gzip header over bytes
+      that are not gzip) keeps any status: a 2xx becomes a malformed verdict
+      (BLOCK in every mode), a 5xx an outage.
+    - Any other body cut short is an outage: the answer never fully arrived.
+    """
     import httpx
 
+    undecodable = isinstance(error, httpx.DecodingError)
+    if not undecodable and response.status_code not in REFUSAL_STATUS_CODES:
+        return None
+    problem = "undecodable" if undecodable else "unreadable"
     return httpx.Response(
         response.status_code,
-        content=f"<undecodable response body: {error}>".encode(),
+        content=f"<{problem} response body: {error}>".encode(),
         request=response.request,
     )
 
 
 def _post_and_read(http: Any, url: str, **kwargs: Any) -> Any:
-    """POST and read the body, keeping the status when the body cannot be
-    decoded (see :func:`_undecodable`)."""
-    import httpx
-
+    """POST and read the body, keeping the status when reading fails but the
+    status already decides the outcome (see :func:`_status_only`)."""
     response = http.send(http.build_request("POST", url, **kwargs), stream=True)
     try:
         response.read()
-    except httpx.DecodingError as error:
-        response.close()
-        return _undecodable(response, error)
+    except Exception as error:
+        # Closing a broken connection may fail too; the read error is the
+        # one that matters.
+        with contextlib.suppress(Exception):
+            response.close()
+        kept = _status_only(response, error)
+        if kept is None:
+            raise
+        return kept
     return response
 
 
 async def _apost_and_read(http: Any, url: str, **kwargs: Any) -> Any:
     """Async :func:`_post_and_read`."""
-    import httpx
-
     response = await http.send(http.build_request("POST", url, **kwargs), stream=True)
     try:
         await response.aread()
-    except httpx.DecodingError as error:
-        await response.aclose()
-        return _undecodable(response, error)
+    except Exception as error:
+        with contextlib.suppress(Exception):
+            await response.aclose()
+        kept = _status_only(response, error)
+        if kept is None:
+            raise
+        return kept
     return response
+
+
+def _snapshot(payload: dict) -> dict:
+    """The event as it is now, detached from the caller's object. Every
+    attempt serializes this copy, so a payload mutated during the backoff
+    cannot send different bytes under the same ``Idempotency-Key`` (Core
+    answers that with a 409 instead of the original verdict)."""
+    return json.loads(json.dumps(payload))
 
 
 def status_detail(response: Any) -> str:
@@ -1118,6 +1142,7 @@ class EvaluationClient:
         across calls — billed once.
         """
         idempotency_key = uuid.uuid4().hex
+        payload = _snapshot(payload)
         # Identity/token I/O happens on this first prepare, outside the budget.
         first: tuple[str, dict, bytes] | None = self._prepared(
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
@@ -1148,9 +1173,13 @@ class EvaluationClient:
             # field of that shape such as a long read floor.
             response = send_with_outage_retry(send, http.timeout, budget_seconds=self._timeout)
         except GovernanceAPIError as e:
-            result = self._network_failure(str(e))
+            failure = str(e)
         else:
-            result = self._evaluate_outcome(response)
+            rejected = self._rejected_request(response)
+            if rejected is None:
+                return self._parse_evaluate_response(response)
+            failure = rejected
+        result = self._network_failure(failure)
         self._report_fallback(result)
         return result
 
@@ -1159,6 +1188,7 @@ class EvaluationClient:
     ) -> EvaluationResult:
         """Async :meth:`evaluate`."""
         idempotency_key = uuid.uuid4().hex
+        payload = _snapshot(payload)
         first: tuple[str, dict, bytes] | None = await self._aprepared(
             "POST", EVALUATE_PATH, EVALUATE_PATH_V2, payload, v3_path=EVALUATE_PATH_V3
         )
@@ -1185,24 +1215,27 @@ class EvaluationClient:
                 send, http.timeout, budget_seconds=self._timeout
             )
         except GovernanceAPIError as e:
-            result = self._network_failure(str(e))
+            failure = str(e)
         else:
-            result = self._evaluate_outcome(response)
+            rejected = self._rejected_request(response)
+            if rejected is None:
+                return self._parse_evaluate_response(response)
+            failure = rejected
+        result = self._network_failure(failure)
         outcome = self._call_on_fallback(result)
         if outcome is not None:
             await self._await_on_fallback(outcome)
         return result
 
-    def _evaluate_outcome(self, response: Any) -> EvaluationResult:
-        """Refusal → raise; 2xx → strict parse; other → on_api_error."""
+    def _rejected_request(self, response: Any) -> str | None:
+        """Refusal → raise; 2xx → None (a verdict to parse); other → the
+        failure reason ``on_api_error`` applies to."""
         self._raise_if_refused(response)
         if 200 <= response.status_code < 300:
-            return self._parse_evaluate_response(response)
+            return None
         # 400/404/409/413/422 (and any 1xx/3xx): the same request fails the
         # same way — not retried.
-        return self._network_failure(
-            f"Governance API rejected the request: {status_detail(response)}"
-        )
+        return f"Governance API rejected the request: {status_detail(response)}"
 
     def _parse_evaluate_response(self, response: Any) -> EvaluationResult:
         try:
@@ -1282,10 +1315,12 @@ class EvaluationClient:
         return EvaluationResult.fallback_allow(reason)
 
     def _call_on_fallback(self, result: EvaluationResult) -> Awaitable[Any] | None:
-        """Call ``on_fallback`` for a fail-open result. Returns the awaitable an
-        async callback produced (the caller awaits or schedules it), else None.
-        A callback that raises ``Exception`` is logged and ignored."""
-        if not result.fallback_used or self._on_fallback is None:
+        """Call ``on_fallback`` with a fail-open ALLOW this client decided —
+        never with a verdict parsed from Core, whose own ``fallback_used`` can
+        accompany a BLOCK. Returns the awaitable an async callback produced
+        (the caller awaits or schedules it), else None. A callback that raises
+        ``Exception`` is logged and ignored."""
+        if self._on_fallback is None:
             return None
         try:
             outcome = self._on_fallback(result)
@@ -1333,7 +1368,7 @@ class EvaluationClient:
             "POST", APPROVAL_PATH, APPROVAL_PATH_V2, payload, v3_path=APPROVAL_PATH_V3
         )
         try:
-            response = self._sync().post(url, content=body, headers=headers)
+            response = _post_and_read(self._sync(), url, content=body, headers=headers)
         except Exception as e:
             logger.warning(f"Failed to poll approval status: {e}")
             return None
@@ -1348,7 +1383,7 @@ class EvaluationClient:
             "POST", APPROVAL_PATH, APPROVAL_PATH_V2, payload, v3_path=APPROVAL_PATH_V3
         )
         try:
-            response = await self._async().post(url, content=body, headers=headers)
+            response = await _apost_and_read(self._async(), url, content=body, headers=headers)
         except Exception as e:
             logger.warning(f"Failed to poll approval status: {e}")
             return None
