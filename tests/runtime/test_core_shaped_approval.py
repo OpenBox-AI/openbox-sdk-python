@@ -5,6 +5,7 @@ keyed by (workflow_id, run_id, activity_id). So an approved request must run
 once, and a rejected or expired one must not run, without any ``approval_id``.
 """
 
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -119,6 +120,18 @@ class TestCoreAdapterStillFailsSafe:
             await adapter.handle_approval(EvaluationResult(verdict=Verdict.REQUIRE_APPROVAL))
         assert core.polls == []
 
+    @pytest.mark.parametrize("value", [None, ""])
+    @pytest.mark.parametrize("missing", ["workflow_id", "run_id", "activity_id"])
+    async def test_incomplete_ids_reject_without_polling(self, missing, value):
+        core = Core({"action": "allow"})
+        adapter = _runtime(core).adapter
+        context = dataclasses.replace(CONFORMANCE_CONTEXT, **{missing: value})
+        with pytest.raises(ApprovalRejectedError, match=missing):
+            await adapter.handle_approval(
+                EvaluationResult(verdict=Verdict.REQUIRE_APPROVAL), context=context
+            )
+        assert core.polls == []
+
     async def test_no_poller_rejects(self):
         with pytest.raises(ApprovalRejectedError, match="failing safe"):
             await CoreAdapter().handle_approval(
@@ -128,13 +141,13 @@ class TestCoreAdapterStillFailsSafe:
 
 
 class TestSyncHookPreflight:
-    def _preflight(self, decision):
+    def _preflight(self, decision, *, context=CONFORMANCE_CONTEXT, fake=None):
         store, adapter = ContextStore(), RecordingHookAdapter()
-        fake = FakeCore(dict(CORE_REQUIRE_APPROVAL), decision)
+        fake = fake or FakeCore(dict(CORE_REQUIRE_APPROVAL), decision)
         runtime = build_conformance_runtime(fake, adapter, store)
         runtime.config.hitl.poll_interval_ms = 0
         hooks, runs = HookRuntime(runtime), []
-        token = store.bind(CONFORMANCE_CONTEXT)
+        token = store.bind(context)
         try:
             if hooks.preflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST):
                 runs.append("ran")
@@ -150,3 +163,30 @@ class TestSyncHookPreflight:
     def test_rejected_never_runs(self):
         with pytest.raises(GovernanceBlockedError):
             self._preflight({"action": "block", "reason": "no"})
+
+    @pytest.mark.parametrize("value", [None, ""])
+    @pytest.mark.parametrize("missing", ["workflow_id", "run_id"])
+    def test_incomplete_ids_block_without_polling(self, missing, value):
+        decision = {"action": "allow"}
+        fake = FakeCore(dict(CORE_REQUIRE_APPROVAL), decision)
+        context = dataclasses.replace(CONFORMANCE_CONTEXT, **{missing: value})
+        with pytest.raises(GovernanceBlockedError, match="needs a human"):
+            self._preflight(decision, context=context, fake=fake)
+        assert len(fake.payloads) == 1  # Core was asked; only the poll is skipped
+        assert fake.approval_requests == []
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_no_activity_id_blocks_without_polling(self, value):
+        """Called directly: a preflight without an activity id is not a
+        governed activity, so it never gets as far as an approval."""
+        store, fake = ContextStore(), FakeCore({"action": "allow"})
+        hooks = HookRuntime(build_conformance_runtime(fake, RecordingHookAdapter(), store))
+        token = store.bind(dataclasses.replace(CONFORMANCE_CONTEXT, activity_id=value))
+        try:
+            with pytest.raises(GovernanceBlockedError):
+                hooks._sync_approval(
+                    EvaluationResult(verdict=Verdict.REQUIRE_APPROVAL), FakeSpan()
+                )
+        finally:
+            store.reset(token)
+        assert fake.approval_requests == []
