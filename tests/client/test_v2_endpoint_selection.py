@@ -21,7 +21,7 @@ from openbox_core.client import (
     HANDOFF_PATH_V2,
     EvaluationClient,
 )
-from openbox_core.errors import OpenBoxConfigError, OpenBoxSigningError
+from openbox_core.errors import GovernanceRefusedError, OpenBoxConfigError, OpenBoxSigningError
 from openbox_core.identity_okta import HEADER_ASSERTION
 
 V1_IDENTITY_HEADERS = (
@@ -100,8 +100,9 @@ class TestOktaRoutesToV2:
             calls.append(request.url.path)
             return httpx.Response(401, json={"reason_code": "assertion_signature_invalid"})
 
-        with pytest.raises(OpenBoxSigningError):
+        with pytest.raises(GovernanceRefusedError) as exc_info:
             _client(handler, identity=make_okta_identity()).evaluate({"x": 1})
+        assert isinstance(exc_info.value.__cause__, OpenBoxSigningError)
         # Exactly one call — never falls back to v1 after the v2 rejection.
         assert calls == [EVALUATE_PATH_V2]
 

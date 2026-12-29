@@ -23,7 +23,12 @@ from ..approvals import ApprovalPoller
 from ..contracts.events import EventEnvelope
 from ..contracts.otel_spans import HookType, Stage
 from ..contracts.results import EvaluationResult, Verdict
-from ..errors import ContractError, GovernanceAPIError, GovernanceBlockedError
+from ..errors import (
+    ContractError,
+    GovernanceAPIError,
+    GovernanceBlockedError,
+    GovernanceRefusedError,
+)
 from ..hooks.events import build_hook_event, resolve_context
 from ..runtime import OpenBoxRuntime
 
@@ -53,7 +58,9 @@ class HookRuntime:
             self._sync_poller = ApprovalPoller(
                 runtime.client,
                 poll_interval_seconds=hitl.poll_interval_ms / 1000.0,
-                max_wait_seconds=(hitl.max_wait_ms / 1000.0) if hitl.max_wait_ms else None,
+                max_wait_seconds=(
+                    None if hitl.max_wait_ms is None else hitl.max_wait_ms / 1000.0
+                ),
             )
 
     # ── Preflight (started stage) ─────────────────────────────────────────
@@ -76,6 +83,8 @@ class HookRuntime:
             return True
         try:
             result = self._gate.preflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()  # BLOCK via the adapter, below
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return self._decide_started(result, span, sync=True)
@@ -94,6 +103,8 @@ class HookRuntime:
             return True
         try:
             result = await self._gate.apreflight(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()
         except (ContractError, GovernanceAPIError) as e:
             self._fail_closed_started(e, span)
         return await self._adecide_started(result, span)
@@ -183,8 +194,9 @@ class HookRuntime:
 
         An adapter exposing ``handle_approval_sync`` owns the flow. Returning
         normally means approved. Without that seam, drive the core poller;
-        no poller / no approval_id ⇒ fail safe: blocked (the operation must
-        not run on an unresolved approval).
+        no poller, or no workflow/run/activity id (Core rejects a poll missing
+        any of them) ⇒ fail safe: blocked (the operation must not run on an
+        unresolved approval).
         """
         ctx = resolve_context(self._store, span)
         adapter_sync = getattr(self._adapter, "handle_approval_sync", None)
@@ -194,7 +206,11 @@ class HookRuntime:
             # for skip-HITL decisions and framework buffer correlation.
             adapter_sync(result, context=ctx)
             return True
-        if self._sync_poller is None or not result.approval_id or ctx is None:
+        if (
+            self._sync_poller is None
+            or ctx is None
+            or not (ctx.workflow_id and ctx.run_id and ctx.activity_id)
+        ):
             self._mark_stopped(result, span)
             self._adapter.raise_hook_blocked(result)  # NoReturn by contract
             # Defense in depth: a misbehaving adapter that RETURNS from its
@@ -203,7 +219,7 @@ class HookRuntime:
                 result.verdict, result.reason or "Blocked (adapter returned)"
             )
         approval = self._sync_poller.wait_for_decision(
-            ctx.workflow_id or "", ctx.run_id or "", ctx.activity_id or ""
+            ctx.workflow_id, ctx.run_id, ctx.activity_id
         )
         if approval.allow_shaped:
             return True

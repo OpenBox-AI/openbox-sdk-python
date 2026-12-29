@@ -24,7 +24,7 @@ from .context import ContextStore, default_context_store
 from .contracts.context import ActivityContext
 from .contracts.events import EventEnvelope
 from .contracts.results import EvaluationResult, Verdict
-from .errors import GuardrailsValidationError
+from .errors import GovernanceRefusedError, GuardrailsValidationError
 from .gate import GovernanceGate
 
 __all__ = ["OpenBoxRuntime"]
@@ -70,6 +70,7 @@ class OpenBoxRuntime:
             sdk_version=config.sdk_version,
             sdk_engine=config.sdk_engine,
             sdk_language=config.sdk_language,
+            on_fallback=config.on_fallback,
         )
         self.gate = GovernanceGate(
             self.client,
@@ -105,12 +106,20 @@ class OpenBoxRuntime:
         is returned to the caller on the sync path (approval flows are async —
         use :meth:`aevaluate_lifecycle` to drive the adapter's approval flow).
         """
-        result = self.gate.evaluate(event)
+        try:
+            result = self.gate.evaluate(event)
+        except GovernanceRefusedError as refusal:
+            # Route through the adapter so frameworks produce their native,
+            # non-retryable block instead of a generic exception.
+            result = refusal.to_result()
         return self._enforce_lifecycle(result, drive_approval=False)
 
     async def aevaluate_lifecycle(self, event: EventEnvelope) -> EvaluationResult:
         """Async evaluate + enforce, including the adapter approval flow."""
-        result = await self.gate.aevaluate(event)
+        try:
+            result = await self.gate.aevaluate(event)
+        except GovernanceRefusedError as refusal:
+            result = refusal.to_result()
         if result.verdict.requires_approval():
             self._check_guardrails(result)
             # Core omits workflow/run/activity IDs from the evaluate response, so

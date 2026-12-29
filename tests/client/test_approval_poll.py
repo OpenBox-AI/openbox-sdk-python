@@ -1,5 +1,7 @@
 """Approval polling tests — client parsing + ApprovalPoller loop semantics."""
 
+import time
+
 import httpx
 import pytest
 
@@ -114,6 +116,50 @@ class TestApprovalPollerLoop:
         result = await poller.await_decision(*ARGS)
         assert result.allow_shaped
         assert calls["n"] == 2
+
+    @pytest.mark.parametrize("answer", [{"action": "allow"}, {"action": "block"}])
+    @pytest.mark.parametrize("use_async", [False, True])
+    async def test_answer_after_the_budget_is_not_accepted(self, answer, use_async):
+        def handler(request):
+            time.sleep(0.1)  # the decision comes back once the budget is spent
+            return httpx.Response(200, json=answer)
+
+        poller = ApprovalPoller(make_client(handler), max_wait_seconds=0.05)
+        with pytest.raises(ApprovalTimeoutError):
+            if use_async:
+                await poller.await_decision(*ARGS)
+            else:
+                poller.wait_for_decision(*ARGS)
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    async def test_zero_budget_never_polls(self, use_async):
+        client, calls = self._sequenced_client([{"action": "allow"}])
+        poller = ApprovalPoller(client, max_wait_seconds=0.0)
+        with pytest.raises(ApprovalTimeoutError):
+            if use_async:
+                await poller.await_decision(*ARGS)
+            else:
+                poller.wait_for_decision(*ARGS)
+        assert calls["n"] == 0
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    async def test_sleep_ends_with_the_budget(self, use_async):
+        client, calls = self._sequenced_client([{"verdict": "require_approval"}])
+        poller = ApprovalPoller(client, poll_interval_seconds=30.0, max_wait_seconds=0.2)
+        started = time.monotonic()
+        with pytest.raises(ApprovalTimeoutError):
+            if use_async:
+                await poller.await_decision(*ARGS)
+            else:
+                poller.wait_for_decision(*ARGS)
+        assert time.monotonic() - started < 5
+        assert calls["n"] == 1
+
+    async def test_answer_within_the_budget_is_accepted(self):
+        client, _ = self._sequenced_client([{"action": "allow"}])
+        poller = ApprovalPoller(client, max_wait_seconds=30.0)
+        assert poller.wait_for_decision(*ARGS).allow_shaped
+        assert (await poller.await_decision(*ARGS)).allow_shaped
 
     def test_backoff_growth_capped(self):
         client, _ = self._sequenced_client([{"action": "allow"}])

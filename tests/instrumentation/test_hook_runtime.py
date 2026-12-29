@@ -132,8 +132,9 @@ class TestApprovalFlows:
         assert store.is_activity_aborted(ACTIVITY_CTX.workflow_id, ACTIVITY_CTX.activity_id)
 
     def test_sync_approval_without_hitl_fails_safe(self, store, adapter):
-        fake_core = FakeCore({"verdict": "require_approval"})  # no approval_id
+        fake_core = FakeCore({"verdict": "require_approval"})
         runtime = build_runtime(fake_core, adapter, store)
+        runtime.config.hitl.enabled = False  # no poller
         hook_runtime = HookRuntime(runtime)
         token = store.bind(ACTIVITY_CTX)
         try:
@@ -141,6 +142,7 @@ class TestApprovalFlows:
                 hook_runtime.preflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST)
         finally:
             store.reset(token)
+        assert fake_core.approval_requests == []
 
     async def test_async_approval_delegates_to_adapter(self, store, adapter):
         fake_core = FakeCore({"verdict": "require_approval", "approval_id": "app-1"})
