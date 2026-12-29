@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5xx) and never stretch the worst-case latency. Each attempt is re-signed (nonces/jtis are
   single-use) and every attempt of one evaluation sends the same
   `Idempotency-Key`, so Core answers a retry of an already-applied event with
-  the original verdict instead of recording it twice. Other 4xx (400, 404,
+  the original verdict instead of recording it twice. The event is copied when
+  `evaluate`/`aevaluate` is called, so every attempt sends the same body bytes
+  even if the caller changes the payload in between. Other 4xx (400, 404,
   409, 413, 422) are not retried.
 - **A fail-open is never silent (PROD-293).** Every fail-open logs at ERROR
   (`OpenBox governance unavailable — action allowed without policy evaluation
@@ -36,7 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EvaluationClient(on_fallback=...)`) with the fallback result. The callback
   may be `async`: `aevaluate` awaits it, `evaluate` schedules it on the running
   event loop or runs it to completion when there is none. A callback that
-  raises `Exception` is logged and never changes the outcome.
+  raises `Exception` is logged and never changes the outcome. A verdict from
+  Core never triggers it, even one that says `fallback_used: true` (Core sets
+  that when one of its own checks fell back, also on a BLOCK); the field stays
+  readable on the result.
 - **A malformed 200 blocks (PROD-293).** A 2xx evaluate response is parsed by
   one strict parser, `openbox_core.contracts.results.parse_wire_verdict`, whose
   verdict is the one returned. Exact values only: `verdict` must be exactly
@@ -64,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to raise `DecodingError`, which was read as "unreachable" and failed
   open. Its status now classifies it: a 2xx is a malformed verdict (BLOCK in
   every mode, logged at ERROR), a 401/402/403 a refusal, a 5xx an outage.
+- **A refusal whose body is cut short still blocks (PROD-926).** When reading
+  the body of a 401/402/403 failed (connection dropped, read timeout), evaluate
+  retried it as an outage and, under `fail_open`, the action ran; an approval
+  poll read it as still pending. The status is now kept: `GovernanceRefusedError`
+  after one request, on evaluate and approval polling, sync and async. Any other
+  status with a cut-short body is still an outage.
 - **A valid verdict next to a malformed field blocks.** A 2xx whose verdict
   is valid but whose other fields cannot be read (say a `guardrails_result`
   that is a list or a string) used to raise a raw `AttributeError`, which
@@ -74,8 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the sync hook fallback rejected every REQUIRE_APPROVAL with no
   `approval_id`, before polling — and Core never sends one — so HITL through
   the base adapter always rejected, even when the approver approved. They now
-  reject only when there is no approval poller or no activity id to poll for;
-  otherwise they poll by workflow, run and activity id. An approved action runs
+  reject only when there is no approval poller, or when the workflow, run or
+  activity id is missing — Core answers 400 to a poll without all three, so
+  they reject at once instead of polling for minutes; otherwise they poll by
+  those ids. An approved action runs
   once; a rejected or expired one still does not run.
 - **The retry budget is the configured evaluate timeout.** `EvaluationClient`
   budgets outage retries on `timeout_seconds`, not on the largest field of its
