@@ -51,6 +51,7 @@ from concurrent.futures import Future, wait
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from ..client import telemetry_only
 from ..config import InstrumentationConfig
 from ..context import activity_scope
 from ..contracts.otel_spans import HookType
@@ -439,7 +440,7 @@ def _attest(
     )
     latency = record.get("latency_ms")
     try:
-        with activity_scope(context, store=runtime._store):
+        with activity_scope(context, store=runtime._store), telemetry_only():
             runtime.completed(
                 span,
                 hook_type=HookType.LLM_PROVENANCE,

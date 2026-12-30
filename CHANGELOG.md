@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   end of the model call) and otherwise sends the provenance in the completion
   response itself. A rejected lookup (401/403/5xx) is logged with its status.
   Lookups run on a small pool of daemon threads, so process exit never waits on
-  one. Nothing is looked up when `completed_telemetry_enabled` is off.
+  one. Nothing is looked up when `completed_telemetry_enabled` is off. When Core
+  refuses or misses the span, that is logged as undelivered telemetry at WARNING,
+  since no action depended on it.
 - `HookType.LLM_PROVENANCE`.
 
 ### Changed

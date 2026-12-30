@@ -65,7 +65,8 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -134,6 +135,32 @@ FAIL_OPEN_LOG_MESSAGE = (
     "OpenBox governance unavailable — action allowed without policy evaluation "
     "(fail_open): %s"
 )
+
+# Set while sending telemetry that no action waits on.
+_TELEMETRY_ONLY: ContextVar[bool] = ContextVar("openbox_telemetry_only", default=False)
+
+
+@contextlib.contextmanager
+def telemetry_only() -> Iterator[None]:
+    """Mark the evaluations inside as telemetry. If Core cannot take one, no
+    action was blocked or ran ungoverned, so the failure is logged at WARNING
+    as an undelivered event and ``on_fallback`` is not called."""
+    token = _TELEMETRY_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _TELEMETRY_ONLY.reset(token)
+
+
+def _log_failure(message: str, reason: str) -> None:
+    """Log what a refusal or an outage did to the action, at ERROR."""
+    if _TELEMETRY_ONLY.get():
+        logger.warning(
+            "OpenBox telemetry not delivered (no action depended on it): %s", reason
+        )
+    else:
+        logger.error(message, reason)
+
 
 # Evaluate outage retry inside ``timeout_seconds``: the FIRST attempt gets the
 # whole timeout (exactly the old per-request timeout, so a slow but healthy
@@ -1330,17 +1357,17 @@ class EvaluationClient:
         )
         if refusal is None:
             return
-        logger.error("OpenBox Core refused the request — action blocked: %s", refusal.reason)
+        _log_failure("OpenBox Core refused the request — action blocked: %s", refusal.reason)
         raise refusal from cause
 
     def _network_failure(self, reason: str) -> EvaluationResult:
         """Apply the on_api_error policy to an outage or request error."""
         if self._on_api_error == "fail_closed":
-            logger.error(
+            _log_failure(
                 "OpenBox governance unavailable — action blocked (fail_closed): %s", reason
             )
             raise GovernanceAPIError(reason)
-        logger.error(FAIL_OPEN_LOG_MESSAGE, reason)
+        _log_failure(FAIL_OPEN_LOG_MESSAGE, reason)
         return EvaluationResult.fallback_allow(reason)
 
     def _call_on_fallback(self, result: EvaluationResult) -> Awaitable[Any] | None:
@@ -1349,7 +1376,7 @@ class EvaluationClient:
         accompany a BLOCK. Returns the awaitable an async callback produced
         (the caller awaits or schedules it), else None. A callback that raises
         ``Exception`` is logged and ignored."""
-        if self._on_fallback is None:
+        if self._on_fallback is None or _TELEMETRY_ONLY.get():
             return None
         try:
             outcome = self._on_fallback(result)

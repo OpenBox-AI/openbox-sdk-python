@@ -1,5 +1,6 @@
 """OpenRouter routing provenance — record shaping, scheduling and the session drain."""
 
+import contextlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import httpx
 import pytest
 
 from openbox_core import client as client_module
+from openbox_core.client import EvaluationClient
 from openbox_core.config import InstrumentationConfig, OpenBoxConfig
 from openbox_core.conformance.fake_core import FakeCore
 from openbox_core.conformance.hook_preflight import CONFORMANCE_CONTEXT
@@ -21,7 +23,10 @@ from openbox_core.conformance.instrumentation import installed_conformance_runti
 from openbox_core.context import ContextStore, activity_scope
 from openbox_core.contracts.context import ActivityContext
 from openbox_core.contracts.otel_spans import HookType
+from openbox_core.errors import GovernanceAPIError, GovernanceBlockedError
+from openbox_core.hooks.preflight import HookRuntime
 from openbox_core.instrumentation import openrouter_provenance as prov
+from openbox_core.runtime import OpenBoxRuntime
 
 GEN_ID = "gen-1761-abcDEF_01"
 REQUEST_BODY = json.dumps(
@@ -233,6 +238,49 @@ class TestAttest:
         monkeypatch.setattr(prov, "_fetch_generation_record", lambda *_a: (None, "late"))
         _attest(captured)
         assert captured.calls == []
+
+
+class TestUndeliveredSpan:
+    """Core refusing or missing the provenance span blocks and allows nothing."""
+
+    def _send(self, monkeypatch, status, on_api_error):
+        monkeypatch.setattr(prov, "_fetch_generation_record", lambda *_a: (GENERATION_RECORD, "found"))
+        monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", 0.001)
+        fallbacks, requests = [], []
+
+        def core(request):
+            requests.append(request)
+            return httpx.Response(status, json={"message": "no"})
+
+        client = EvaluationClient(
+            "https://core.test",
+            "obx_test_abc",
+            on_api_error=on_api_error,
+            on_fallback=fallbacks.append,
+            transport=httpx.MockTransport(core),
+        )
+        config = OpenBoxConfig(api_url="https://core.test", api_key="obx_test_abc")
+        store = ContextStore()
+        _attest(HookRuntime(OpenBoxRuntime(config, client=client, context_store=store)))
+        assert requests  # the span did go out
+        assert not store.is_activity_aborted(CONTEXT.workflow_id, CONTEXT.activity_id)
+        return client, fallbacks
+
+    @pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+    @pytest.mark.parametrize("status", [402, 503])
+    def test_is_a_warning_not_a_governance_error(self, monkeypatch, caplog, status, on_api_error):
+        client, fallbacks = self._send(monkeypatch, status, on_api_error)
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+        assert "telemetry not delivered" in caplog.text
+        assert "action blocked" not in caplog.text
+        assert "action allowed" not in caplog.text
+        assert fallbacks == []
+
+        # A real action on the same client is still reported loudly.
+        caplog.clear()
+        with contextlib.suppress(GovernanceBlockedError, GovernanceAPIError):
+            client.evaluate({"x": 1})
+        assert [r for r in caplog.records if r.levelno == logging.ERROR]
 
 
 def _fake_openrouter(monkeypatch, status: int, seen: list | None = None):
