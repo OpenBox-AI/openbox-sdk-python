@@ -221,7 +221,8 @@ def normalize_generation_record(
 ) -> dict[str, Any]:
     """Flatten OpenRouter's generation record into the fields we attest."""
     root = raw if isinstance(raw, dict) else {}
-    record = root.get("data") if isinstance(root.get("data"), dict) else root
+    data = root.get("data")
+    record = data if isinstance(data, dict) else root
     attempts = []
     for entry in record.get("provider_responses") or []:
         if isinstance(entry, dict):
@@ -298,7 +299,9 @@ def record_from_response(
                 finish_reason = choice["finish_reason"]
     if provider is None and model is None:
         return None
-    cost_details = usage.get("cost_details") if isinstance(usage.get("cost_details"), dict) else {}
+    cost_details = usage.get("cost_details")
+    if not isinstance(cost_details, dict):
+        cost_details = {}
     return {
         "generation_id": generation_id,
         "provider": provider,
