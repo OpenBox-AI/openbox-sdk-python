@@ -134,7 +134,7 @@ class TestApprovalFlows:
     def test_sync_approval_without_hitl_fails_safe(self, store, adapter):
         fake_core = FakeCore({"verdict": "require_approval"})
         runtime = build_runtime(fake_core, adapter, store)
-        runtime.config.hitl.enabled = False
+        runtime.config.hitl.enabled = False  # no poller
         hook_runtime = HookRuntime(runtime)
         token = store.bind(ACTIVITY_CTX)
         try:
@@ -142,6 +142,7 @@ class TestApprovalFlows:
                 hook_runtime.preflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST)
         finally:
             store.reset(token)
+        assert fake_core.approval_requests == []
 
     def test_sync_approval_polls_without_approval_id(self, store, adapter):
         # Core's REQUIRE_APPROVAL verdict carries no approval_id; the poll is

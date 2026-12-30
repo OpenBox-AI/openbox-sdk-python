@@ -102,14 +102,18 @@ class CoreAdapter:
                 "REQUIRE_APPROVAL verdict but no approval flow is configured — "
                 "failing safe (operation not run)"
             )
-        # The approval is polled by workflow/run/activity id. Core's verdict
-        # carries no approval_id, so that is not required here.
-        workflow_id, run_id, activity_id = _approval_poll_ids(result, context)
-        if not (workflow_id and run_id and activity_id):
+        # Core never assigns ``approval_id``; the poll is keyed by
+        # (workflow_id, run_id, activity_id), so gate on those, not on it.
+        # Core answers 400 when any is empty, so polling could never resolve.
+        ids = _approval_poll_ids(result, context)
+        names = ("workflow_id", "run_id", "activity_id")
+        missing = [name for name, value in zip(names, ids, strict=True) if not value]
+        if missing:
             raise ApprovalRejectedError(
-                "REQUIRE_APPROVAL verdict without the workflow/run/activity ids to "
-                "poll — failing safe (operation not run)"
+                f"REQUIRE_APPROVAL verdict but no {', '.join(missing)} to poll the "
+                "approval with — failing safe (operation not run)"
             )
+        workflow_id, run_id, activity_id = ids
         approval = await self._poller.await_decision(workflow_id, run_id, activity_id)
         if approval.allow_shaped:
             return
@@ -133,7 +137,11 @@ class CoreAdapter:
     @staticmethod
     def _raise_stop(result: EvaluationResult) -> NoReturn:
         from ..contracts.results import Verdict
+        from ..errors import GovernanceRefusedError
 
+        refusal = GovernanceRefusedError.from_result(result)
+        if refusal is not None:
+            raise refusal
         if result.verdict is Verdict.HALT:
             raise GovernanceHaltError(result.reason or "Halted by governance policy")
         raise GovernanceBlockedError(

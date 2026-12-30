@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "wire"))
 from span_fixtures import TRACE_ID, FakeSpan  # noqa: E402
 
 from openbox_core.client import EvaluationClient
-from openbox_core.config import OpenBoxConfig
+from openbox_core.config import HitlConfig, OpenBoxConfig
 from openbox_core.conformance.fake_core import FakeCore, fake_client
 from openbox_core.conformance.hook_preflight import (
     CONFORMANCE_CONTEXT,
@@ -23,7 +23,7 @@ from openbox_core.conformance.hook_preflight import (
 )
 from openbox_core.context import ContextStore
 from openbox_core.contracts.otel_spans import HookType
-from openbox_core.errors import ContractError, GovernanceHaltError
+from openbox_core.errors import ApprovalTimeoutError, ContractError, GovernanceHaltError
 from openbox_core.hooks.preflight import HookRuntime
 from openbox_core.runtime import OpenBoxRuntime
 
@@ -167,3 +167,27 @@ class TestSyncApprovalAdapterSeam:
 
         assert hooks.preflight(span, hook_type=HookType.HTTP_REQUEST, fields=HTTP_FIELDS) is True
         assert len(fake.approval_requests) == 1
+
+    def test_zero_max_wait_times_out_instead_of_waiting_forever(self):
+        adapter, store = RecordingHookAdapter(), ContextStore()
+        fake = FakeCore({"verdict": "require_approval", "approval_id": "appr-1"})
+        # An approval that would arrive at once: a budget of 0 must not take it.
+        fake.queue.append({"verdict": "require_approval", "approval_id": "appr-1"})
+        fake.queue.append({"action": "allow"})
+        runtime = OpenBoxRuntime(
+            OpenBoxConfig(
+                api_url="https://core.test",
+                api_key="obx_test_conformance",
+                hitl=HitlConfig(max_wait_ms=0),
+            ),
+            adapter,
+            client=fake_client(fake),
+            context_store=store,
+        )
+        span = _bound_span(store)
+
+        with pytest.raises(ApprovalTimeoutError, match="after 0ms"):
+            HookRuntime(runtime).preflight(
+                span, hook_type=HookType.HTTP_REQUEST, fields=HTTP_FIELDS
+            )
+        assert fake.approval_requests == []
