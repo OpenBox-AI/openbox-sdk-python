@@ -454,8 +454,23 @@ def schedule_openrouter_provenance(
 
     No-op unless provenance is turned on, the call went to OpenRouter, inside a
     governed activity, and the response carried a generation id. Returns
-    immediately.
+    immediately and never raises.
     """
+    try:
+        _schedule(runtime, context, parent_span, request, request_body, response_body)
+    except Exception:
+        # The model call already succeeded; a body we cannot read must not fail it.
+        logger.warning("routing provenance could not be scheduled", exc_info=True)
+
+
+def _schedule(
+    runtime: Any,
+    context: Any,
+    parent_span: Any,
+    request: Any,
+    request_body: str | None,
+    response_body: str | None,
+) -> None:
     if context is None or not context.activity_id or not context.activity_type:
         return
     if not _enabled(runtime._runtime.config.instrumentation):

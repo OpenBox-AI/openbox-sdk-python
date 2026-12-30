@@ -11,6 +11,10 @@ import pytest
 
 from openbox_core import client as client_module
 from openbox_core.config import InstrumentationConfig, OpenBoxConfig
+from openbox_core.conformance.fake_core import FakeCore
+from openbox_core.conformance.hook_preflight import CONFORMANCE_CONTEXT
+from openbox_core.conformance.instrumentation import installed_conformance_runtime
+from openbox_core.context import ContextStore, activity_scope
 from openbox_core.contracts.context import ActivityContext
 from openbox_core.contracts.otel_spans import HookType
 from openbox_core.instrumentation import openrouter_provenance as prov
@@ -354,6 +358,28 @@ class TestSchedule:
         monkeypatch.setattr(prov, "_attest", boom)
         self._schedule()
         assert not prov._pending
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_malformed_200_never_breaks_the_model_call(asynchronous, monkeypatch, caplog):
+    monkeypatch.setattr(prov, "_attest", lambda *_a: None)
+    body = {"id": GEN_ID, "provider": "OpenAI", "choices": 7}
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=body))
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    headers = {"authorization": "Bearer sk-or-test"}
+    store = ContextStore()
+    with installed_conformance_runtime(
+        FakeCore(), store=store, file_enabled=False, openrouter_provenance_enabled=True
+    ):
+        with activity_scope(CONFORMANCE_CONTEXT, store=store):
+            if asynchronous:
+                async with httpx.AsyncClient(transport=transport) as client:
+                    response = await client.post(url, json={}, headers=headers)
+            else:
+                with httpx.Client(transport=transport) as client:
+                    response = client.post(url, json={}, headers=headers)
+    assert response.json() == body
+    assert "routing provenance could not be scheduled" in caplog.text
 
 
 class TestSessionDrain:
