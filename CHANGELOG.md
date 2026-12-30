@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
 ### Added
 - OpenRouter routing provenance, **off by default**. Turn it on with
   `OPENBOX_OPENROUTER_PROVENANCE=true` or
