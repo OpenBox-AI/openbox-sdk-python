@@ -10,6 +10,10 @@ it was:
   the data region, latency and every fallback attempt — but is published
   late, measured on live anywhere from a few seconds to over a minute.
 
+Off by default, because every span is one more metered evaluation: turn it on
+with ``InstrumentationConfig.openrouter_provenance_enabled`` or
+``OPENBOX_OPENROUTER_PROVENANCE=true``.
+
 For each governed model call that goes through OpenRouter, this module reads
 the response, tries the generation record for a short, bounded window, and
 sends Core one hook span carrying ``gen_ai.generation.id`` plus the
@@ -17,9 +21,12 @@ sends Core one hook span carrying ``gen_ai.generation.id`` plus the
 arrived in time, otherwise from the response alone. Core classifies such a
 span as ``llm_provenance`` and the dashboard's Provenance tab aggregates it.
 
-The attribute names and semantics match the OpenRouter TypeScript SDK
+The attribute names match the OpenRouter TypeScript SDK
 (``openbox-openrouter-sdk-ts``, ``src/provenance.ts``) so both SDKs feed the
-same panel.
+same panel. The checks behind the ``honored`` flags are not identical: that SDK
+compares model ids exactly, while :func:`is_model_honored` also accepts a dated
+snapshot of the requested model, and provider names are compared here without
+their punctuation.
 
 The work runs on a small pool of background threads after the model call has
 returned, so it is never on the critical path of the answer. Each lookup has a
@@ -44,6 +51,7 @@ from concurrent.futures import Future, wait
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from ..config import InstrumentationConfig
 from ..context import activity_scope
 from ..contracts.otel_spans import HookType
 
@@ -90,12 +98,16 @@ _work: queue.SimpleQueue[tuple[Future[None], Callable[[], None]]] = queue.Simple
 _workers: list[threading.Thread] = []
 
 
-def _enabled() -> bool:
-    return os.environ.get("OPENBOX_OPENROUTER_PROVENANCE", "").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+def _enabled(instrumentation: InstrumentationConfig) -> bool:
+    if not instrumentation.completed_telemetry_enabled:
+        return False  # the span would be dropped, so do not look it up either
+    if instrumentation.openrouter_provenance_enabled is not None:
+        return instrumentation.openrouter_provenance_enabled
+    return os.environ.get("OPENBOX_OPENROUTER_PROVENANCE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
@@ -440,10 +452,13 @@ def schedule_openrouter_provenance(
 ) -> None:
     """Start collecting provenance for one completed OpenRouter call.
 
-    No-op unless the call went to OpenRouter, inside a governed activity, and
-    the response carried a generation id. Returns immediately.
+    No-op unless provenance is turned on, the call went to OpenRouter, inside a
+    governed activity, and the response carried a generation id. Returns
+    immediately.
     """
-    if not _enabled() or context is None or not context.activity_id or not context.activity_type:
+    if context is None or not context.activity_id or not context.activity_type:
+        return
+    if not _enabled(runtime._runtime.config.instrumentation):
         return
     url = str(getattr(request, "url", "") or "")
     if not _is_openrouter_call(url):

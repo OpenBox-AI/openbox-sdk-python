@@ -61,8 +61,16 @@ Stream read failures retain their original exception and report partial evidence
 
 ## OpenRouter routing provenance
 
+Off by default. Turn it on with `OPENBOX_OPENROUTER_PROVENANCE=true` or
+`InstrumentationConfig(openrouter_provenance_enabled=True)`; the config value,
+when set, wins over the environment variable.
+
+**Billing:** each OpenRouter call then costs one extra metered evaluation, on
+top of the started and completed evaluations of the call itself (three instead
+of two), so it uses up the evaluation quota faster.
+
 With the `http` extra installed, a governed `httpx` call to `openrouter.ai` made
-inside an activity also reports which upstream provider served it. After the
+inside an activity then also reports which upstream provider served it. After the
 response arrives, the SDK sends Core an `llm_provenance` span carrying
 `gen_ai.generation.id`, the upstream provider and served model, cost and token
 usage, finish reason, and whether the requested model and `provider.only`
@@ -82,7 +90,10 @@ OpenRouter, aggregates these spans.
   lookups only (at most `DRAIN_TIMEOUT_SECONDS`, longer than the budget),
   because Core does not record spans that arrive after the session closes.
   `OpenBoxRuntime.close()` waits for any that remain.
-- Set `OPENBOX_OPENROUTER_PROVENANCE=false` to turn it off.
+- The requested model counts as honoured when the served model is the same one or
+  a dated snapshot of it (`gpt-4-0613`, `gpt-4o-mini-2024-07-18`); a different
+  model such as `gpt-4o-mini` for `gpt-4o` does not.
+- Nothing is looked up or sent when `completed_telemetry_enabled` is off.
 
 ## Okta AI Agent identity (`okta_ai_agent`)
 

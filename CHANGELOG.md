@@ -8,7 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- OpenRouter routing provenance. After a governed `httpx` call to `openrouter.ai`
+- OpenRouter routing provenance, **off by default**. Turn it on with
+  `OPENBOX_OPENROUTER_PROVENANCE=true` or
+  `InstrumentationConfig(openrouter_provenance_enabled=True)`. **Each OpenRouter
+  call then costs one extra metered evaluation** (three instead of two). After a
+  governed `httpx` call to `openrouter.ai`
   completes inside an activity, the SDK sends an `llm_provenance` span carrying
   the generation id, upstream provider, served model, cost, token usage, finish
   reason and requested-vs-honored routing (`gen_ai.*`, `openbox.routing.*`,
@@ -17,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   end of the model call) and otherwise sends the provenance in the completion
   response itself. A rejected lookup (401/403/5xx) is logged with its status.
   Lookups run on a small pool of daemon threads, so process exit never waits on
-  one. Disable with `OPENBOX_OPENROUTER_PROVENANCE=false`.
+  one. Nothing is looked up when `completed_telemetry_enabled` is off.
 - `HookType.LLM_PROVENANCE`.
 
 ### Changed

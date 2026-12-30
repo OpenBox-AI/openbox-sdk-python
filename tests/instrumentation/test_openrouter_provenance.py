@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from openbox_core import client as client_module
+from openbox_core.config import InstrumentationConfig, OpenBoxConfig
 from openbox_core.contracts.context import ActivityContext
 from openbox_core.contracts.otel_spans import HookType
 from openbox_core.instrumentation import openrouter_provenance as prov
@@ -68,6 +69,13 @@ CONTEXT = ActivityContext(
 def _request(url="https://openrouter.ai/api/v1/chat/completions", authorization="Bearer sk-or-test"):
     headers = {"authorization": authorization} if authorization else {}
     return SimpleNamespace(url=url, headers=headers)
+
+
+def _runtime(**instrumentation):
+    """The part of a HookRuntime that scheduling reads; provenance on unless overridden."""
+    toggles = {"openrouter_provenance_enabled": True, **instrumentation}
+    config = OpenBoxConfig(instrumentation=InstrumentationConfig(**toggles))
+    return SimpleNamespace(_runtime=SimpleNamespace(config=config))
 
 
 class _RecordingRuntime:
@@ -284,9 +292,9 @@ class TestSchedule:
         monkeypatch.setattr(prov, "_attest", lambda *args: calls.append(args))
         return calls
 
-    def _schedule(self, *, request=None, context=CONTEXT, response=RESPONSE_BODY):
+    def _schedule(self, *, runtime=None, request=None, context=CONTEXT, response=RESPONSE_BODY):
         prov.schedule_openrouter_provenance(
-            object(), context, None, request or _request(), REQUEST_BODY, response
+            runtime or _runtime(), context, None, request or _request(), REQUEST_BODY, response
         )
         prov.drain_openrouter_provenance(timeout=5)
 
@@ -315,9 +323,28 @@ class TestSchedule:
         self._schedule(**kwargs)
         assert attested == []
 
-    def test_env_toggle_disables(self, attested, monkeypatch):
-        monkeypatch.setenv("OPENBOX_OPENROUTER_PROVENANCE", "false")
-        self._schedule()
+    @pytest.mark.parametrize(
+        ("config", "env", "sent"),
+        [
+            (None, None, False),
+            (None, "", False),
+            (None, "false", False),
+            (None, "true", True),
+            (None, " ON ", True),
+            (True, "false", True),
+            (False, "true", False),
+        ],
+    )
+    def test_is_opt_in(self, attested, monkeypatch, config, env, sent):
+        monkeypatch.delenv("OPENBOX_OPENROUTER_PROVENANCE", raising=False)
+        if env is not None:
+            monkeypatch.setenv("OPENBOX_OPENROUTER_PROVENANCE", env)
+        self._schedule(runtime=_runtime(openrouter_provenance_enabled=config))
+        assert bool(attested) is sent
+
+    def test_no_lookup_when_completed_telemetry_is_off(self, attested):
+        # The span would be dropped, so the customer's key must not be sent either.
+        self._schedule(runtime=_runtime(completed_telemetry_enabled=False))
         assert attested == []
 
     def test_attest_errors_never_raise(self, monkeypatch):
@@ -339,7 +366,7 @@ class TestSessionDrain:
             finished.append(True)
 
         monkeypatch.setattr(prov, "_attest", slow_attest)
-        prov.schedule_openrouter_provenance(object(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
+        prov.schedule_openrouter_provenance(_runtime(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
         threading.Timer(0.2, release.set).start()
 
         client_module._drain_provenance({"workflow_id": CONTEXT.workflow_id, "run_id": CONTEXT.run_id})
@@ -348,7 +375,7 @@ class TestSessionDrain:
     def test_closing_one_session_does_not_wait_for_another(self, monkeypatch):
         release = threading.Event()
         monkeypatch.setattr(prov, "_attest", lambda *_a: release.wait(5))
-        prov.schedule_openrouter_provenance(object(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
+        prov.schedule_openrouter_provenance(_runtime(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
         try:
             started = time.monotonic()
             client_module._drain_provenance({"workflow_id": "other-wf", "run_id": "other-run"})
@@ -362,7 +389,7 @@ class TestSessionDrain:
         release = threading.Event()
         monkeypatch.setattr(prov, "_attest", lambda *_a: release.wait(5))
         for _ in range(prov._MAX_WORKERS * 3):
-            prov.schedule_openrouter_provenance(object(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
+            prov.schedule_openrouter_provenance(_runtime(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
         try:
             assert len(prov._workers) <= prov._MAX_WORKERS
             assert all(worker.daemon for worker in prov._workers)

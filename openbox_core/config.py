@@ -156,6 +156,9 @@ class InstrumentationConfig:
     install_opentelemetry: bool = True
     preflight_enabled: bool = True
     completed_telemetry_enabled: bool = True
+    # One extra metered evaluation per OpenRouter call, so opt-in. None follows
+    # OPENBOX_OPENROUTER_PROVENANCE (off when unset).
+    openrouter_provenance_enabled: bool | None = None
 
 
 @dataclass
