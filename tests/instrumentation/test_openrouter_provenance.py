@@ -121,6 +121,27 @@ class TestRecordShaping:
         assert prov.is_model_honored("mistralai/mistral-large", requested) is False
         assert prov.is_model_honored("openai/gpt-4o", {"model": "openrouter/auto"}) is None
 
+    @pytest.mark.parametrize(
+        ("asked", "served", "honored"),
+        [
+            ("openai/gpt-4o", "openai/gpt-4o", True),
+            ("openai/gpt-4o:free", "OpenAI/GPT-4o", True),
+            ("openai/gpt-4o", "openai/gpt-4o-2024-08-06", True),
+            ("openai/gpt-4", "openai/gpt-4-0613", True),
+            ("openai/gpt-4o", "openai/gpt-4o-mini", False),
+            ("openai/gpt-4o", "openai/gpt-4o-mini-2024-07-18", False),
+            ("openai/gpt-4", "openai/gpt-4-turbo", False),
+            ("openai/gpt-4", "openai/gpt-4-turbo-2024-04-09", False),
+            ("openai/gpt-4", "openai/gpt-4-0613-preview", False),
+            ("openai/gpt-4.1", "openai/gpt-4x1", False),
+        ],
+    )
+    def test_model_honored_accepts_only_a_dated_snapshot(self, asked, served, honored):
+        assert prov.is_model_honored(served, {"model": asked}) is honored
+        # The same rule applies to the caller's own fallback chain.
+        requested = {"model": "mistralai/mistral-large", "models": [asked]}
+        assert prov.is_model_honored(served, requested) is honored
+
     def test_generation_record_attributes(self):
         requested = prov.extract_requested_routing(REQUEST_BODY)
         attrs = prov.provenance_attributes(

@@ -78,6 +78,7 @@ LOOKUP_BUDGET_SECONDS = 12.0
 # time to send the span, so the wait never ends before the lookup does.
 DRAIN_TIMEOUT_SECONDS = LOOKUP_BUDGET_SECONDS + 5.0
 _MAX_WORKERS = 4
+_SNAPSHOT_SUFFIX = r"(?:-\d{4}-\d{2}-\d{2}|-\d{4})?"
 _GENERATION_ID = re.compile(r'"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"')
 
 SessionKey = tuple[str, str]
@@ -160,7 +161,11 @@ def is_routing_honored(provider: str | None, requested: dict[str, Any]) -> bool 
 
 
 def is_model_honored(model: str | None, requested: dict[str, Any]) -> bool | None:
-    """Did the model that ran match one the caller named? None for auto-routing."""
+    """Did the model that ran match one the caller named? None for auto-routing.
+
+    Besides equality only a dated snapshot counts (``gpt-4-0613`` or
+    ``gpt-4o-mini-2024-07-18``): any other suffix names a different model.
+    """
     asked = requested.get("model")
     if model is None or not asked or asked.startswith("openrouter/auto"):
         return None
@@ -169,8 +174,10 @@ def is_model_honored(model: str | None, requested: dict[str, Any]) -> bool | Non
     def base(value: str) -> str:
         return value.lower().split(":", 1)[0]
 
-    # OpenRouter reports dated snapshots (`openai/gpt-4o-mini-2024-07-18`).
-    return any(base(model) == base(n) or base(model).startswith(base(n) + "-") for n in named)
+    served = base(model)
+    return any(
+        re.fullmatch(re.escape(base(n)) + _SNAPSHOT_SUFFIX, served) is not None for n in named
+    )
 
 
 def _number(value: Any) -> float | int | None:
