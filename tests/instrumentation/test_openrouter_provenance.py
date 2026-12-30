@@ -2,8 +2,12 @@
 
 import json
 import logging
+import os
+import queue
+import signal
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import httpx
@@ -423,6 +427,61 @@ class TestSessionDrain:
             release.set()
             prov.drain_openrouter_provenance(timeout=10)
         assert not prov._pending
+
+    def test_reset_after_fork_starts_empty(self, monkeypatch):
+        # What a forked child inherits: a full pool of dead workers, the
+        # parent's lookups, and a lock another thread may have held.
+        held = threading.Lock()
+        held.acquire()
+        inherited = queue.SimpleQueue()
+        inherited.put(object())
+        monkeypatch.setattr(prov, "_pending", {("wf-1", "run-1"): {Future()}})
+        monkeypatch.setattr(prov, "_pending_lock", held)
+        monkeypatch.setattr(prov, "_work", inherited)
+        monkeypatch.setattr(prov, "_workers", [threading.Thread()] * prov._MAX_WORKERS)
+        done = threading.Event()
+        monkeypatch.setattr(prov, "_attest", lambda *_a: done.set())
+
+        prov._reset_after_fork()
+
+        assert (prov._pending, prov._workers, prov._work.empty()) == ({}, [], True)
+        prov.schedule_openrouter_provenance(_runtime(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY)
+        assert done.wait(5)
+        prov.drain_openrouter_provenance(timeout=5)
+        assert not prov._pending
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+    def test_lookups_run_in_a_forked_child(self, monkeypatch):
+        def schedule():
+            prov.schedule_openrouter_provenance(
+                _runtime(), CONTEXT, None, _request(), REQUEST_BODY, RESPONSE_BODY
+            )
+
+        ran = []
+        release = threading.Event()
+        monkeypatch.setattr(prov, "_attest", lambda *_a: release.wait(20))
+        for _ in range(prov._MAX_WORKERS + 1):
+            schedule()  # a full pool and a backlog in the parent
+        pid = os.fork()
+        if pid == 0:  # never return to pytest from here
+            status = 1
+            try:
+                signal.alarm(15)
+                prov._attest = lambda *_a: ran.append(True)
+                started = time.monotonic()
+                schedule()
+                prov.drain_openrouter_provenance(CONTEXT.workflow_id, CONTEXT.run_id, timeout=5)
+                status = 0 if ran == [True] and time.monotonic() - started < 5 else 2
+            finally:
+                os._exit(status)
+        try:
+            _, wait_status = os.waitpid(pid, 0)
+        finally:
+            release.set()
+            prov.drain_openrouter_provenance(timeout=10)
+        assert os.waitstatus_to_exitcode(wait_status) == 0
+        assert not prov._pending  # the parent's own lookups were not disturbed
 
     @pytest.mark.parametrize(
         ("event_type", "closes"),

@@ -98,6 +98,21 @@ _work: queue.SimpleQueue[tuple[Future[None], Callable[[], None]]] = queue.Simple
 _workers: list[threading.Thread] = []
 
 
+def _reset_after_fork() -> None:
+    """Start the child empty: threads do not survive a fork, so the parent's
+    workers would fill the pool there without ever running a lookup, and the
+    lock may have been held. The parent still sends its own lookups."""
+    global _pending, _pending_lock, _work, _workers
+    _pending = {}
+    _pending_lock = threading.Lock()
+    _work = queue.SimpleQueue()
+    _workers = []
+
+
+if hasattr(os, "register_at_fork"):  # not on Windows
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def _enabled(instrumentation: InstrumentationConfig) -> bool:
     if not instrumentation.completed_telemetry_enabled:
         return False  # the span would be dropped, so do not look it up either
