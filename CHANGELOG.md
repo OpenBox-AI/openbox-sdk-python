@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
+### Added
+- OpenRouter routing provenance, **off by default**. Turn it on with
+  `OPENBOX_OPENROUTER_PROVENANCE=true` or
+  `InstrumentationConfig(openrouter_provenance_enabled=True)`. **Each OpenRouter
+  call then costs one extra metered evaluation** (three instead of two). After a
+  governed `httpx` call to `openrouter.ai`
+  completes inside an activity, the SDK sends an `llm_provenance` span carrying
+  the generation id, upstream provider, served model, cost, token usage, finish
+  reason and requested-vs-honored routing (`gen_ai.*`, `openbox.routing.*`,
+  `openbox.model.*`). It looks up OpenRouter's generation record within a fixed
+  12-second budget (`LOOKUP_BUDGET_SECONDS`, retries included, counted from the
+  end of the model call) and otherwise sends the provenance in the completion
+  response itself. A rejected lookup (401/403/5xx) is logged with its status.
+  Lookups run on a small pool of daemon threads, so process exit never waits on
+  one. Nothing is looked up when `completed_telemetry_enabled` is off. When Core
+  refuses or misses the span, that is logged as undelivered telemetry at WARNING,
+  since no action depended on it.
+- `HookType.LLM_PROVENANCE`.
+
+### Changed
+- `EvaluationClient.evaluate` / `aevaluate` wait for the closing session's own
+  pending provenance lookups before sending `WorkflowCompleted` or
+  `WorkflowFailed` (bounded by `DRAIN_TIMEOUT_SECONDS`, longer than the lookup
+  budget), since Core drops spans that arrive after the session closes. Other
+  sessions' lookups are not waited on. `OpenBoxRuntime.close()` drains the rest.
+
 ## [1.5.0] - 2026-12-08
 
 ### Fixed

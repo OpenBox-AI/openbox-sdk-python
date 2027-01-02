@@ -59,6 +59,42 @@ A response closed before transport EOF records the consumed prefix and sets
 that stop reading after an SSE end marker and then close the HTTP response.
 Stream read failures retain their original exception and report partial evidence.
 
+## OpenRouter routing provenance
+
+Off by default. Turn it on with `OPENBOX_OPENROUTER_PROVENANCE=true` or
+`InstrumentationConfig(openrouter_provenance_enabled=True)`; the config value,
+when set, wins over the environment variable.
+
+**Billing:** each OpenRouter call then costs one extra metered evaluation, on
+top of the started and completed evaluations of the call itself (three instead
+of two), so it uses up the evaluation quota faster.
+
+With the `http` extra installed, a governed `httpx` call to `openrouter.ai` made
+inside an activity then also reports which upstream provider served it. After the
+response arrives, the SDK sends Core an `llm_provenance` span carrying
+`gen_ai.generation.id`, the upstream provider and served model, cost and token
+usage, finish reason, and whether the requested model and `provider.only`
+routing were honoured (`gen_ai.*`, `openbox.routing.*`, `openbox.model.*`).
+The dashboard's Provenance tab, shown for agents whose workflow engine is
+OpenRouter, aggregates these spans.
+
+- The lookup runs on a small pool of background (daemon) threads and never
+  delays or fails the model call. It reuses the call's own `Authorization`
+  header; no extra key is needed.
+- OpenRouter's generation record (which adds data region, latency and fallback
+  attempts) is published late, so it is tried within a 12-second budget
+  (`LOOKUP_BUDGET_SECONDS`), counted from the end of the model call. When it is
+  not ready, the provenance in the completion response itself is sent instead.
+  A lookup rejected by OpenRouter (401/403/5xx) is logged with its status.
+- `WorkflowCompleted` / `WorkflowFailed` wait for that session's pending
+  lookups only (at most `DRAIN_TIMEOUT_SECONDS`, longer than the budget),
+  because Core does not record spans that arrive after the session closes.
+  `OpenBoxRuntime.close()` waits for any that remain.
+- The requested model counts as honoured when the served model is the same one or
+  a dated snapshot of it (`gpt-4-0613`, `gpt-4o-mini-2024-07-18`); a different
+  model such as `gpt-4o-mini` for `gpt-4o` does not.
+- Nothing is looked up or sent when `completed_telemetry_enabled` is off.
+
 ## Okta AI Agent identity (`okta_ai_agent`)
 
 An agent whose OpenBox identity is verified against an Okta AI Agent credential

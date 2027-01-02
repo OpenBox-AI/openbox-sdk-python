@@ -144,6 +144,21 @@ class TestApprovalFlows:
             store.reset(token)
         assert fake_core.approval_requests == []
 
+    def test_sync_approval_polls_without_approval_id(self, store, adapter):
+        # Core's REQUIRE_APPROVAL verdict carries no approval_id; the poll is
+        # keyed by the bound activity.
+        fake_core = FakeCore({"verdict": "require_approval"}, {"action": "allow"})
+        runtime = build_runtime(fake_core, adapter, store)
+        runtime.config.hitl.poll_interval_ms = 0
+        hook_runtime = HookRuntime(runtime)
+        token = store.bind(ACTIVITY_CTX)
+        try:
+            assert hook_runtime.preflight(FakeSpan(), hook_type=HookType.HTTP_REQUEST) is True
+        finally:
+            store.reset(token)
+        (poll,) = fake_core.approval_requests
+        assert poll["activity_id"] == ACTIVITY_CTX.activity_id
+
     async def test_async_approval_delegates_to_adapter(self, store, adapter):
         fake_core = FakeCore({"verdict": "require_approval", "approval_id": "app-1"})
         hook_runtime = HookRuntime(build_runtime(fake_core, adapter, store))
